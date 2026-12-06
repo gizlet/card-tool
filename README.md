@@ -176,14 +176,22 @@ reserve (2% of the blocks, at most 4096).
 ```
 
 Puts packages and offline system updates into `device/inbox/` with the
-plan that names them:
+plan that names them. An entry may leave out `src` (or give `null`) to keep
+what the inbox already has under that name: a file
+(`{"name","size","sha256"}`) must be there (`not_found`) with that size and
+SHA-256 (`checksum`, also when it is not a regular file); a directory
+(`{"name"}`) must be there (`not_found`) and hold only regular files and
+directories (`invalid`), and is kept as it is. Kept entries count as named,
+satisfy the plan's references like staged ones, and are read back in step 7.
 
 1. Checks the arguments: names are one path component, not starting with
    `.`, at most 240 bytes, not `plan.json`, `plan.json.new` or
    `results.json`; every `install` in the plan names one of `files` with the
    same `size` and `sha256`, every `system` one of `dirs`. Directories may
    hold only regular files and directories.
-2. Reads every host file and checks its size and SHA-256 (`checksum`).
+2. Reads every host file and checks its size and SHA-256 (`checksum`),
+   then checks the entries without `src` against the card as above. A
+   rejected request writes nothing.
 3. Keeps entries already on the card with the same size and SHA-256
    (directories: the same tree, file for file), and refuses with `no_space`
    and `{"needed","free"}` when the rest does not fit.
@@ -194,10 +202,13 @@ plan that names them:
    removes `plan.json`.
 6. Deletes every inbox entry the request does not name, except
    `plan.json` and `results.json`.
-7. Reads every staged file back and checks its SHA-256.
+7. Reads every file the request names back and checks its SHA-256; a kept
+   directory's files are read back to check they are readable (there is
+   nothing to compare them with).
 
 Everything it creates is owned by root:root, files 0600, directories 0700.
-Result: `{"written":N,"verified":true}`, `written` being the bytes copied.
+Result: `{"written":N,"verified":true}`, `written` being the bytes copied
+(kept entries count 0).
 Progress covers hashing, copying and reading back.
 
 ### `check`

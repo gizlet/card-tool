@@ -340,6 +340,64 @@ def test_stage_no_space():
     fsck(img)
 
 
+@test
+def test_stage_keep():
+    """Entries without src keep what the inbox already has."""
+    import hashlib
+    img = base_fs()
+    d = fresh_dir("stage-keep")
+    a = package(d, "a-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 300000, 31)
+    x = package(d, "x-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 5000, 32)
+    sysdir = {"name": "system-v0.5.1", "src": system_dir(d)}
+    gc("stage", {"plan": plan_for([a, x], [sysdir]), "files": [a, x], "dirs": [sysdir]}, dev=img)
+    sys_before = tree_snapshot(img, "device/inbox/system-v0.5.1")
+
+    # A and the system update kept, B new, X no longer named.
+    kept_a = {k: a[k] for k in ("name", "size", "sha256")}
+    kept_dir = {"name": "system-v0.5.1"}
+    b = package(d, "b-2.0.0-aarch64-unknown-linux-gnu-lite.gzl", 70000, 33)
+    plan = plan_for([kept_a, b], [kept_dir])
+    s = Serve(img)
+    r, progress = s.request("stage", plan=plan, files=[kept_a, b], dirs=[kept_dir])
+    eq(r, {"written": b["size"], "verified": True})
+    check(progress and progress[-1]["done"] == progress[-1]["total"], f"progress: {progress[-3:]}")
+    eq(s.request("close")[0]["check"]["ok"], True)
+    eq(s.finish(), 0)
+    fsck(img)
+    eq(sorted(n for n in ls_tree(img, "device/inbox") if "/" not in n),
+       sorted([a["name"], b["name"], "plan.json", "system-v0.5.1"]))
+    eq(hashlib.sha256(cat(img, f"/device/inbox/{a['name']}")).hexdigest(), a["sha256"])
+    eq(tree_snapshot(img, "device/inbox/system-v0.5.1"), sys_before, "kept directory unchanged")
+    eq(json.loads(cat(img, "/device/inbox/plan.json")), plan)
+    # "src": null means the same as no src.
+    gc("stage", {"plan": plan, "files": [dict(kept_a, src=None), dict(b, src=None)],
+                 "dirs": [dict(kept_dir, src=None)]}, dev=img)
+    eq(json.loads(cat(img, "/device/inbox/plan.json")), plan)
+
+    with open(img, "rb") as fh:
+        before = fh.read()
+    # Missing, a different SHA-256, a different size, a directory missing.
+    gone = {"name": "gone-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", "size": 10, "sha256": "0" * 64}
+    gc("stage", {"plan": None, "files": [gone]}, dev=img, ok="not_found")
+    gc("stage", {"plan": None, "files": [dict(kept_a, sha256="1" * 64)]}, dev=img, ok="checksum")
+    gc("stage", {"plan": None, "files": [dict(kept_a, size=a["size"] + 1)]}, dev=img, ok="checksum")
+    gc("stage", {"plan": None, "dirs": [{"name": "system-v9.9.9"}]}, dev=img, ok="not_found")
+    gc("stage", {"plan": None, "files": [{"name": "system-v0.5.1", "size": 1, "sha256": "0" * 64}]},
+       dev=img, ok="checksum")
+    gc("stage", {"plan": None, "dirs": [{"name": a["name"]}]}, dev=img, ok="not_found")
+    # The plan must still agree with a kept entry.
+    gc("stage", {"plan": plan_for([dict(kept_a, sha256="2" * 64)]), "files": [kept_a]},
+       dev=img, ok="invalid")
+    gc("stage", {"plan": plan_for([kept_a]), "files": [dict(kept_a, src=5)]}, dev=img, ok="invalid")
+    with open(img, "rb") as fh:
+        eq(fh.read() == before, True, "a rejected stage wrote to the card")
+
+    # A kept directory may hold only regular files and directories.
+    debugfs(img, ["symlink /device/inbox/system-v0.5.1/link /device"], write=True)
+    gc("stage", {"plan": None, "files": [kept_a], "dirs": [kept_dir]}, dev=img, ok="invalid")
+    fsck(img)
+
+
 # ---------------------------------------------------------------- files
 
 def nfd(s):
@@ -812,8 +870,9 @@ def crash_fixture(d):
     new_plan["id"] = "20261207T120000Z-beef"
     make_host_tree(src, {"New/x.txt": b"x" * 7000, "New/deep/y.txt": b"y" * 100,
                          "Same.txt": b"second"})
+    kept = {k: keep[k] for k in ("name", "size", "sha256")}  # no src: already in the inbox
     requests = [
-        {"op": "stage", "plan": new_plan, "files": [keep, changed, added], "dirs": [newdir]},
+        {"op": "stage", "plan": new_plan, "files": [kept, changed, added], "dirs": [newdir]},
         {"op": "put", "src": os.path.join(src, "New"), "path": HOME},
         {"op": "put", "src": os.path.join(src, "Same.txt"), "path": HOME},
         {"op": "rm", "path": HOME + "/Old"},

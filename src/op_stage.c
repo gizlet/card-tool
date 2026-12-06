@@ -5,8 +5,9 @@
  *
  * Order matters for a write that is cut short: packages are written as
  * .<name>.part and renamed, plan.json last (as plan.json.new, renamed over
- * the old one), then everything plan.json does not reference is deleted.
- * Until the rename the old plan stays complete; after it the new one is.
+ * the old one), then everything the request does not name is deleted.
+ * An entry without src names what the inbox already has: it must be
+ * there (and match, for a file), is kept as it is and read back.
  *
  * Copyright (C) 2026 Gizlet contributors. GPL-2.0; see LICENSE.
  */
@@ -31,6 +32,8 @@ struct entry {
 	int is_dir;
 	unsigned long long size;	/* files */
 	unsigned char sha[32];		/* files: expected */
+	int existing;			/* no src: keep what the inbox has */
+	unsigned long long card_bytes;	/* existing dirs: their files' bytes */
 	int on_card;			/* same name and size on the card */
 	int keep;
 	struct item *items;		/* dirs */
@@ -101,6 +104,21 @@ static int number_arg(const cJSON *v, unsigned long long *out)
 	return 0;
 }
 
+/* An entry's src: a host path, or NULL (omitted or null) to keep the
+ * entry the inbox already has. */
+static int src_arg(const cJSON *it, const char *name, const char **src)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(it, "src");
+
+	*src = NULL;
+	if (!v || cJSON_IsNull(v))
+		return 0;
+	if (!cJSON_IsString(v) || !*v->valuestring)
+		return gc_fail("invalid", "%s: bad src", name);
+	*src = v->valuestring;
+	return 0;
+}
+
 static int parse_args(const cJSON *args, struct stage *s, const cJSON **plan)
 {
 	const cJSON *files = cJSON_GetObjectItemCaseSensitive(args, "files");
@@ -120,7 +138,7 @@ static int parse_args(const cJSON *args, struct stage *s, const cJSON **plan)
 	s->n = 0;
 	cJSON_ArrayForEach(it, files) {
 		const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(it, "name"));
-		const char *src = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(it, "src"));
+		const char *src;
 		const char *sha = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(it, "sha256"));
 		struct entry *e = &s->e[s->n];
 
@@ -128,29 +146,31 @@ static int parse_args(const cJSON *args, struct stage *s, const cJSON **plan)
 			return gc_fail("invalid", "bad file name %s", name ? name : "(none)");
 		if (find(s, name))
 			return gc_fail("invalid", "%s is listed twice", name);
-		if (!src || !*src)
-			return gc_fail("invalid", "%s: no src", name);
+		if (src_arg(it, name, &src))
+			return -1;
 		if (number_arg(cJSON_GetObjectItemCaseSensitive(it, "size"), &e->size))
 			return gc_fail("invalid", "%s: bad size", name);
 		if (parse_hex(sha, e->sha))
 			return gc_fail("invalid", "%s: bad sha256", name);
 		e->name = name;
 		e->src = src;
+		e->existing = src == NULL;
 		s->n++;
 	}
 	cJSON_ArrayForEach(it, dirs) {
 		const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(it, "name"));
-		const char *src = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(it, "src"));
+		const char *src;
 		struct entry *e = &s->e[s->n];
 
 		if (!name || !valid_inbox_name(name))
 			return gc_fail("invalid", "bad directory name %s", name ? name : "(none)");
 		if (find(s, name))
 			return gc_fail("invalid", "%s is listed twice", name);
-		if (!src || !*src)
-			return gc_fail("invalid", "%s: no src", name);
+		if (src_arg(it, name, &src))
+			return -1;
 		e->name = name;
 		e->src = src;
+		e->existing = src == NULL;
 		e->is_dir = 1;
 		s->n++;
 	}
@@ -293,6 +313,8 @@ static int verify_host(struct stage *s)
 		unsigned char sha[32];
 		unsigned long long size;
 
+		if (e->existing)
+			continue;
 		if (host_lstat(e->src, &st))
 			return host_fail("reading", e->src);
 		if (e->is_dir) {
@@ -434,6 +456,97 @@ static int remove_if_present(ext2_ino_t dir, const char *name)
 	return fsx_remove(dir, name);
 }
 
+/* A kept directory may hold only regular files and directories; adds up
+ * its files' bytes. */
+static int check_kept_tree(ext2_ino_t dir, const char *label,
+			   unsigned long long *bytes, int depth)
+{
+	struct fsx_entry *e;
+	size_t n, i;
+	int rc = 0;
+
+	if (depth > 32)
+		return gc_fail("invalid", "device/inbox/%s: nested too deeply", label);
+	if (fsx_list(dir, &e, &n))
+		return -1;
+	for (i = 0; i < n && !rc; i++) {
+		struct ext2_inode_large inode;
+
+		if (fsx_read_inode(e[i].ino, &inode))
+			rc = -1;
+		else if (LINUX_S_ISREG(inode.i_mode))
+			*bytes += EXT2_I_SIZE(&inode);
+		else if (LINUX_S_ISDIR(inode.i_mode))
+			rc = check_kept_tree(e[i].ino, label, bytes, depth + 1);
+		else
+			rc = gc_fail("invalid", "device/inbox/%s holds %s, which is not a regular file or directory",
+				     label, e[i].name);
+	}
+	fsx_free_list(e, n);
+	return rc;
+}
+
+/* Reads every file of a kept directory back; there is nothing to compare
+ * them with, so it only has to be readable. */
+static int read_kept_tree(struct stage *s, ext2_ino_t dir, const char *label,
+			  int depth)
+{
+	struct fsx_entry *e;
+	size_t n, i;
+	int rc = 0;
+
+	if (depth > 32)
+		return gc_fail("invalid", "device/inbox/%s: nested too deeply", label);
+	if (fsx_list(dir, &e, &n))
+		return -1;
+	for (i = 0; i < n && !rc; i++) {
+		struct ext2_inode_large inode;
+		unsigned char sha[32];
+		unsigned long long size;
+
+		if (fsx_read_inode(e[i].ino, &inode))
+			rc = -1;
+		else if (LINUX_S_ISREG(inode.i_mode))
+			rc = fsx_hash(e[i].ino, sha, &size, &s->done, s->total, label);
+		else if (LINUX_S_ISDIR(inode.i_mode))
+			rc = read_kept_tree(s, e[i].ino, label, depth + 1);
+		else
+			rc = gc_fail("invalid", "device/inbox/%s holds %s, which is not a regular file or directory",
+				     label, e[i].name);
+	}
+	fsx_free_list(e, n);
+	return rc;
+}
+
+/* An entry without src: what the inbox has must be there, and for a file
+ * have the size given (its SHA-256 is checked once the host files are). */
+static int check_existing(struct entry *e, ext2_ino_t inbox,
+			  unsigned long long *bytes)
+{
+	struct ext2_inode_large inode;
+	ext2_ino_t ino;
+
+	if (!inbox || ext2fs_lookup(card.fs, inbox, e->name, strlen(e->name), NULL, &ino))
+		return gc_fail("not_found", "device/inbox/%s does not exist", e->name);
+	if (fsx_read_inode(ino, &inode))
+		return -1;
+	if (e->is_dir) {
+		if (!LINUX_S_ISDIR(inode.i_mode))
+			return gc_fail("not_found", "device/inbox/%s is not a directory", e->name);
+		if (check_kept_tree(ino, e->name, &e->card_bytes, 0))
+			return -1;
+		*bytes += e->card_bytes;
+		return 0;
+	}
+	if (!LINUX_S_ISREG(inode.i_mode))
+		return gc_fail("checksum", "device/inbox/%s is not a regular file", e->name);
+	if (EXT2_I_SIZE(&inode) != e->size)
+		return gc_fail("checksum", "device/inbox/%s is %llu bytes, not %llu", e->name,
+			       (unsigned long long) EXT2_I_SIZE(&inode), e->size);
+	*bytes += 2 * e->size;	/* hashed now and read back at the end */
+	return 0;
+}
+
 static int verify_card(struct stage *s, ext2_ino_t inbox)
 {
 	size_t i, j;
@@ -451,6 +564,11 @@ static int verify_card(struct stage *s, ext2_ino_t inbox)
 				return -1;
 			if (size != e->size || memcmp(sha, e->sha, 32))
 				return gc_fail("checksum", "%s does not read back correctly", e->name);
+			continue;
+		}
+		if (e->existing) {
+			if (read_kept_tree(s, ino, e->name, 0))
+				return -1;
 			continue;
 		}
 		for (j = 0; j < e->nitems; j++) {
@@ -496,6 +614,7 @@ static int run(const cJSON *args, struct stage *s, cJSON **result)
 	ext2_ino_t device, inbox = 0;
 	struct ext2_inode_large inode;
 	unsigned long long host_bytes = 0, card_bytes = 0, copy_bytes = 0;
+	unsigned long long existing_bytes = 0, kept_back = 0;
 	unsigned long long needed_blocks = 0;
 	long long needed, free_bytes;
 	size_t i;
@@ -525,6 +644,12 @@ static int run(const cJSON *args, struct stage *s, cJSON **result)
 		struct entry *e = &s->e[i];
 		ext2_ino_t ino;
 
+		if (e->existing) {
+			if (check_existing(e, inbox, &existing_bytes))
+				return -1;
+			kept_back += e->is_dir ? e->card_bytes : e->size;
+			continue;
+		}
 		if (e->is_dir && scan_dir(e, e->src, "", 0))
 			return -1;
 		host_bytes += entry_bytes(e);
@@ -540,7 +665,7 @@ static int run(const cJSON *args, struct stage *s, cJSON **result)
 		if (e->on_card)
 			card_bytes += entry_bytes(e);
 	}
-	s->total = host_bytes * 3 + card_bytes;
+	s->total = host_bytes * 3 + card_bytes + existing_bytes;
 	if (verify_host(s))
 		return -1;
 
@@ -550,6 +675,18 @@ static int run(const cJSON *args, struct stage *s, cJSON **result)
 		unsigned char sha[32];
 		unsigned long long size;
 
+		if (e->existing) {
+			if (!e->is_dir) {
+				if (fsx_lookup(inbox, e->name, &ino) ||
+				    fsx_hash(ino, sha, &size, &s->done, s->total, e->name))
+					return -1;
+				if (size != e->size || memcmp(sha, e->sha, 32))
+					return gc_fail("checksum", "the sha256 of device/inbox/%s does not match",
+						       e->name);
+			}
+			e->keep = 1;
+			continue;
+		}
 		if (!e->on_card || fsx_lookup(inbox, e->name, &ino))
 			continue;
 		if (e->is_dir) {
@@ -593,7 +730,7 @@ static int run(const cJSON *args, struct stage *s, cJSON **result)
 		free(text);
 		return gc_fail_space(needed, free_bytes);
 	}
-	s->total = s->done + copy_bytes + host_bytes;
+	s->total = s->done + copy_bytes + host_bytes + kept_back;
 
 	if (card_begin_write())
 		goto fail;
