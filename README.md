@@ -164,6 +164,8 @@ reserve (2% of the blocks, at most 4096).
   of their files).
 - `profiles`: directories of `profiles/` that hold a `profile.ini`, with the
   value of its `name = ...` line (`""` without one).
+- Package and profile directories whose names start with `.` (a handheld
+  install or profile creation in progress) are left out.
 
 ### `stage`
 
