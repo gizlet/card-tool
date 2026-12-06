@@ -1,0 +1,51 @@
+gizlet-card
+Copyright (C) 2026 Gizlet contributors
+
+gizlet-card as a whole is licensed under the GNU General Public License,
+version 2 (LICENSE), because it includes code from e2fsck and debugfs that
+is available under the GPL only. It contains the third-party code listed
+below, each part under its own license, all compatible with the GPL v2.
+The files are copied unmodified except where noted; their copyright
+headers are kept.
+
+e2fsprogs 1.47.3 (https://e2fsprogs.sourceforge.net/)
+  Source: https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.3/e2fsprogs-1.47.3.tar.gz
+  SHA-256 7d4612f4e4f7ca6c2f669679028bcb02763e3b6280c9c19b2cf168eaf65e88af
+  (matches kernel.org's signed sha256sums.asc). scripts/vendor-e2fsprogs.sh
+  copies the files below from it; e2fsprogs' own NOTICE is in
+  third_party/e2fsprogs/NOTICE.
+
+  third_party/e2fsprogs/lib/ext2fs/   libext2fs: GNU Library General Public
+                                      License, version 2 (see each file).
+      Also ext2_err.c, ext2_err.h, crc32c_table.h and ext2_types.h, which
+      the upstream build generates (compile_et's awk scripts, the
+      gen_crc32ctable program, configure's substitutions for 32-bit int
+      and 64-bit long long); the vendoring script regenerates them and
+      they are byte-identical to what upstream's configure produces.
+  third_party/e2fsprogs/lib/et/       libcom_err: MIT-style license
+                                      (Copyright 1987, 1988 MIT Student
+                                      Information Processing Board).
+  third_party/e2fsprogs/lib/e2p/e2p.h libe2p header (only its declarations
+                                      are used): GNU LGPL v2.
+  third_party/e2fsprogs/e2fsck/recovery.c, revoke.c
+                                      Journal recovery from the Linux
+                                      kernel (Stephen C. Tweedie, Red Hat):
+                                      GPL-2.0+.
+  third_party/e2fsprogs/e2fsck/jfs_user.h
+                                      GPL v2 or later.
+
+src/journal.c
+  Derived from e2fsprogs 1.47.3 debugfs/journal.c (Copyright (C) 2000
+  Andreas Dilger, Theodore Ts'o; parts Copyright (C) 1999 Red Hat
+  Software), GPL v2 or later. Changes are described at the top of the file.
+
+cJSON 1.7.19 (https://github.com/DaveGamble/cJSON)
+  third_party/cjson/: MIT license (third_party/cjson/LICENSE),
+  Copyright (c) 2009-2017 Dave Gamble and cJSON contributors.
+
+utf8proc 2.12.0 (https://github.com/JuliaStrings/utf8proc)
+  third_party/utf8proc/: MIT "expat" license and the Unicode data license
+  (third_party/utf8proc/LICENSE.md).
+
+The ext2fs Windows-port shim headers in config/ (config.h, blkid/blkid.h,
+mingw/arpa/inet.h) are gizlet-card's own, GPL v2.

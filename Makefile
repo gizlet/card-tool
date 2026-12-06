@@ -5,8 +5,10 @@
 #   make windows    x86_64 MinGW-w64 cross build (build/windows/gizlet-card-windows-x64.exe)
 #   make test       scripts/test.sh against build/native/gizlet-card
 #   make clean
+# V=1 shows the commands.
 
 TARGET ?= native
+Q := $(if $(filter 1,$(V)),,@)
 
 E2FS := third_party/e2fsprogs
 EXT2FS_SRC := $(addprefix $(E2FS)/lib/ext2fs/,alloc.c alloc_sb.c alloc_stats.c \
@@ -71,21 +73,25 @@ windows:
 
 $(OUT): $(ALL_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(LDFLAGS) -o $@ $(ALL_OBJ) $(LDLIBS)
+	@echo "  LD    $@"
+	$(Q)$(CC) $(LDFLAGS) -o $@ $(ALL_OBJ) $(LDLIBS)
 
 # Vendored code: upstream's warnings are upstream's.
 $(E2FS_OBJ) $(THIRD_OBJ): $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -w -c -o $@ $<
+	@echo "  CC    $<"
+	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) -w -c -o $@ $<
 
 # Journal replay: e2fsck's recovery code with debugfs' glue (DEBUGFS).
 $(JOURNAL_OBJ): $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DDEBUGFS -w -c -o $@ $<
+	@echo "  CC    $<"
+	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) -DDEBUGFS -w -c -o $@ $<
 
 $(APP_OBJ): $(OBJDIR)/%.o: %.c src/gc.h config/config.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c -o $@ $<
+	@echo "  CC    $<"
+	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c -o $@ $<
 
 test: all
 	scripts/test.sh build/native/gizlet-card

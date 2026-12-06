@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, impl]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Linux (build, tests, Windows cross-build)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends e2fsprogs gcc-mingw-w64-x86-64
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Test
+        env:
+          GC_IMAGE: download
+          GC_TEST_MOUNT: "1"
+        run: |
+          sudo mkdir -p /mnt/gizlet-card-tests
+          sudo chown "$(id -u):$(id -g)" /mnt/gizlet-card-tests
+          GC_WORK=/mnt/gizlet-card-tests scripts/test.sh
+      - name: Cross-build for Windows
+        run: |
+          make -j"$(nproc)" windows
+          scripts/check-binaries.sh windows build/windows/gizlet-card-windows-x64.exe
+      - name: Make the Windows job's card image
+        env:
+          GC_WORK: ${{ runner.temp }}/fixture
+        run: python3 tests/make_fixture.py build/fixture.img
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gizlet-card-windows-x64
+          path: build/windows/gizlet-card-windows-x64.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-fixture
+          path: build/fixture.img
+          if-no-files-found: error
+          retention-days: 3
+
+  macos:
+    name: macOS (universal build, tests)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install e2fsprogs
+        run: brew install e2fsprogs
+      - name: Build
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" macos
+          scripts/check-binaries.sh macos build/macos/gizlet-card-macos
+      - name: Test
+        env:
+          E2FS_SBIN: /opt/homebrew/opt/e2fsprogs/sbin
+          GC_IMAGE: download
+          GC_TEST_LARGE_MB: "2100"
+        run: scripts/test.sh build/macos/gizlet-card-macos
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gizlet-card-macos
+          path: build/macos/gizlet-card-macos
+          if-no-files-found: error
+
+  windows:
+    name: Windows (image file and raw disk)
+    needs: linux
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gizlet-card-windows-x64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-fixture
+          path: fixture
+      - name: An image file (--device FILE --offset)
+        run: |
+          Copy-Item fixture\fixture.img "$env:RUNNER_TEMP\file.img"
+          python tests\windows_smoke.py --exe dist\gizlet-card-windows-x64.exe `
+            --device "$env:RUNNER_TEMP\file.img" --offset 352321536 `
+            --work "$env:RUNNER_TEMP\w-file" --summary "$env:RUNNER_TEMP\file.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: A raw disk (an attached VHD as \\.\PhysicalDriveN), grow included
+        run: |
+          $vhd = "$env:RUNNER_TEMP\raw.vhd"
+          python tests\vhd.py add fixture\fixture.img $vhd 1073741824
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $disk = Mount-DiskImage -ImagePath $vhd -StorageType VHD -NoDriveLetter -PassThru | Get-Disk
+          $n = $disk.Number
+          Write-Host "disk $n, $($disk.Size) bytes, $($disk.LogicalSectorSize)-byte sectors, offline $($disk.IsOffline), read-only $($disk.IsReadOnly)"
+          if ($disk.IsOffline) { Set-Disk -Number $n -IsOffline $false }
+          if ($disk.IsReadOnly) { Set-Disk -Number $n -IsReadOnly $false }
+          python tests\windows_smoke.py --exe dist\gizlet-card-windows-x64.exe `
+            --device "\\.\PhysicalDrive$n" --offset 352321536 --grow `
+            --work "$env:RUNNER_TEMP\w-raw" --summary "$env:RUNNER_TEMP\raw.json"
+          $rc = $LASTEXITCODE
+          Dismount-DiskImage -ImagePath $vhd | Out-Null
+          if ($rc) { exit $rc }
+          python tests\vhd.py strip $vhd
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Move-Item $vhd "$env:RUNNER_TEMP\raw.img"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-results
+          path: |
+            ${{ runner.temp }}/file.img
+            ${{ runner.temp }}/file.json
+            ${{ runner.temp }}/raw.img
+            ${{ runner.temp }}/raw.json
+          if-no-files-found: error
+          retention-days: 3
+
+  windows-verify:
+    name: Windows results through e2fsck
+    needs: windows
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-results
+          path: results
+      - name: e2fsck -fn and contents
+        env:
+          GC_WORK: ${{ runner.temp }}/verify
+        run: |
+          python3 tests/windows_verify.py results/file.img results/file.json
+          python3 tests/windows_verify.py results/raw.img results/raw.json

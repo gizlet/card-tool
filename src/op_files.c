@@ -558,19 +558,56 @@ static char *part_for(const char *name)
 	return p;
 }
 
-static int clean_parts(ext2_ino_t dir)
+/* Removes the .<name>.gizlet-part files an interrupted put left anywhere
+ * in a home folder; once per home folder and process. Directory entries'
+ * file types say which entries are folders, so links are never followed. */
+static int clean_parts(ext2_ino_t dir, int depth)
 {
 	struct fsx_entry *e;
 	size_t n, i;
 	int rc = 0;
 
+	if (depth > 256)
+		return 0;
 	if (fsx_list(dir, &e, &n))
 		return -1;
-	for (i = 0; i < n && !rc; i++)
+	for (i = 0; i < n && !rc; i++) {
 		if (is_part(e[i].name))
 			rc = fsx_remove(dir, e[i].name);
+		else if (e[i].ftype == EXT2_FT_DIR)
+			rc = clean_parts(e[i].ino, depth + 1);
+	}
 	fsx_free_list(e, n);
 	return rc;
+}
+
+static int clean_home(const char *path)
+{
+	static ext2_ino_t done[64];
+	static size_t ndone;
+	char home[512];
+	const char *third = path;
+	ext2_ino_t ino;
+	size_t i;
+	int k;
+
+	for (k = 0; k < 3; k++) {
+		third = strchr(third, '/');
+		if (!third)
+			break;
+		third++;
+	}
+	snprintf(home, sizeof(home), "%.*s", third ? (int) (third - path - 1) : (int) strlen(path), path);
+	if (resolve_dir(home, &ino))
+		return -1;
+	for (i = 0; i < ndone; i++)
+		if (done[i] == ino)
+			return 0;
+	if (clean_parts(ino, 0))
+		return -1;
+	if (ndone < sizeof(done) / sizeof(done[0]))
+		done[ndone++] = ino;
+	return 0;
 }
 
 static int put_items(struct put_ctx *p, ext2_ino_t target)
@@ -646,7 +683,7 @@ int op_put(const cJSON *args, cJSON **result)
 		goto out;
 	}
 	if (p.n) {
-		if (card_begin_write() || clean_parts(target))
+		if (card_begin_write() || clean_home(path))
 			goto out;
 		rc = put_items(&p, target);
 		if (!rc)

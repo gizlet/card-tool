@@ -14,6 +14,8 @@
 #include <string.h>
 #include <time.h>
 
+#include "ext2fs/ext3_extents.h"
+
 #define FS (card.fs)
 #define CHUNK_BLOCKS 1024		/* 4 MiB transfers */
 
@@ -153,6 +155,8 @@ long long fsx_inode_mtime(const struct ext2_inode_large *inode)
 		sec += (long long) (inode->i_mtime_extra & EXT4_EPOCH_MASK) << 32;
 	return sec;
 }
+
+static void stamp(struct ext2_inode_large *inode, long long now);
 
 /* Writes a new inode over whatever its slot held, extra space zeroed. */
 static int write_new_inode(ext2_ino_t ino, struct ext2_inode_large *inode)
@@ -481,26 +485,106 @@ cJSON *fsx_read_json(ext2_ino_t dir, const char *name, int *present)
 
 /* ---- creating ---- */
 
+/*
+ * Creates a directory in an order that leaves, wherever it is cut short,
+ * a filesystem e2fsck -p repairs without asking:
+ *   1. the inode, complete but deleted (no links, dtime set), which
+ *      e2fsck treats as unused;
+ *   2. the directory block, which nothing refers to yet;
+ *   3. the entry in the parent, naming an inode that is still unused, so
+ *      e2fsck clears the entry; its file type matches the inode's mode,
+ *      which e2fsck compares when the slot lies in the group's unused
+ *      inode area on the card;
+ *   4. the inode with its links;
+ *   5. the parent's link count, which e2fsck -p corrects if it is off.
+ * ext2fs_mkdir2 writes the inode with the extent flag before its extent
+ * header and before the entry exists, either of which e2fsck -p refuses.
+ */
 int fsx_mkdir(ext2_ino_t parent, const char *name, int mode, long long mtime,
-	      ext2_ino_t *ino)
+	      ext2_ino_t *ret)
 {
-	struct ext2_inode_large inode;
+	struct ext2_inode_large inode, slot, pinode;
 	long long now = (long long) time(NULL);
+	ext2_ino_t ino, existing;
+	blk64_t blk = 0;
+	char *block = NULL;
 	errcode_t err;
 
-	err = ext2fs_mkdir2(FS, parent, 0, 0, EXT2FS_LINK_EXPAND, name, ino);
-	if (err == EXT2_ET_DIR_EXISTS)
+	if (!ext2fs_lookup(FS, parent, name, strlen(name), NULL, &existing))
 		return gc_fail("exists", "%s already exists", name);
+	err = ext2fs_new_inode(FS, parent, LINUX_S_IFDIR | 0755, NULL, &ino);
 	if (err)
-		return gc_fail_ext2(err, "creating directory %s", name);
-	if (fsx_read_inode(*ino, &inode))
-		return -1;
+		return gc_fail_ext2(err, "allocating an inode for %s", name);
+	memset(&inode, 0, sizeof(inode));
+	err = ext2fs_new_block2(FS, ext2fs_find_inode_goal(FS, ino, (struct ext2_inode *) &inode, 0),
+				NULL, &blk);
+	if (err)
+		return gc_fail_ext2(err, "allocating a block for %s", name);
+	ext2fs_inode_alloc_stats2(FS, ino, +1, 1);
+	ext2fs_block_alloc_stats2(FS, blk, +1);
+	/* The directory block's checksum covers the inode's generation:
+	 * keep the one the slot has on the card. */
+	memset(&slot, 0, sizeof(slot));
+	err = ext2fs_read_inode_full(FS, ino, (struct ext2_inode *) &slot, sizeof(slot));
+	if (err) {
+		ext2fs_block_alloc_stats2(FS, blk, -1);
+		ext2fs_inode_alloc_stats2(FS, ino, -1, 1);
+		return gc_fail_ext2(err, "reading inode %u", ino);
+	}
 	inode.i_mode = LINUX_S_IFDIR | (mode & 07777);
-	inode.i_uid = inode.i_gid = 0;
-	ext2fs_set_i_uid_high(inode, 0);
-	ext2fs_set_i_gid_high(inode, 0);
+	inode.i_generation = slot.i_generation;
+	inode.i_size = FS->blocksize;
+	ext2fs_iblk_set(FS, (struct ext2_inode *) &inode, 1);
+	if (ext2fs_has_feature_extents(FS->super)) {
+		struct ext3_extent_header *eh = (struct ext3_extent_header *) inode.i_block;
+		struct ext3_extent *ex = (struct ext3_extent *) (eh + 1);
+
+		eh->eh_magic = ext2fs_cpu_to_le16(EXT3_EXT_MAGIC);
+		eh->eh_entries = ext2fs_cpu_to_le16(1);
+		eh->eh_max = ext2fs_cpu_to_le16((sizeof(inode.i_block) - sizeof(*eh)) / sizeof(*ex));
+		eh->eh_depth = 0;
+		ex->ee_block = 0;
+		ex->ee_len = ext2fs_cpu_to_le16(1);
+		ex->ee_start = ext2fs_cpu_to_le32((__u32) blk);
+		ex->ee_start_hi = ext2fs_cpu_to_le16((__u16) (blk >> 32));
+		inode.i_flags |= EXT4_EXTENTS_FL;
+	} else {
+		inode.i_block[0] = (__u32) blk;
+	}
 	set_times(&inode, now, mtime ? mtime : now, now);
-	return fsx_write_inode(*ino, &inode);
+	inode.i_links_count = 0;
+	ext2fs_set_dtime(FS, (struct ext2_inode *) &inode);
+	if (write_new_inode(ino, &inode))
+		goto undo;
+	err = ext2fs_new_dir_block(FS, ino, parent, &block);
+	if (!err)
+		err = ext2fs_write_dir_block4(FS, blk, block, 0, ino);
+	ext2fs_free_mem(&block);
+	if (!err)
+		err = ext2fs_link(FS, parent, name, ino, EXT2_FT_DIR | EXT2FS_LINK_EXPAND);
+	if (err) {
+		gc_fail_ext2(err, "creating directory %s", name);
+		goto undo;
+	}
+	inode.i_links_count = 2;
+	inode.i_dtime = 0;
+	if (fsx_write_inode(ino, &inode))
+		return -1;
+	if (fsx_read_inode(parent, &pinode))
+		return -1;
+	if (pinode.i_links_count >= EXT2_LINK_MAX - 1 || pinode.i_links_count <= 1)
+		pinode.i_links_count = 1;	/* dir_nlink: too many to count */
+	else
+		pinode.i_links_count++;
+	stamp(&pinode, now);
+	if (fsx_write_inode(parent, &pinode))
+		return -1;
+	*ret = ino;
+	return 0;
+undo:
+	ext2fs_block_alloc_stats2(FS, blk, -1);
+	ext2fs_inode_alloc_stats2(FS, ino, -1, 1);
+	return -1;
 }
 
 unsigned long long fsx_blocks_for(unsigned long long bytes)
@@ -880,6 +964,14 @@ static int drop_subdir_link(ext2_ino_t dir, int is_dir)
 	return fsx_write_inode(dir, &inode);
 }
 
+/*
+ * Removing and renaming keep every intermediate state one that e2fsck -p
+ * (which the handheld runs on a card whose write was cut short) repairs
+ * without asking: an inode is released before the entry naming it goes
+ * (e2fsck clears entries for unused inodes), never left allocated without
+ * a name (an unattached inode with blocks, or a directory, needs a
+ * manual e2fsck), and a directory never has two names.
+ */
 int fsx_remove(ext2_ino_t dir, const char *name)
 {
 	struct ext2_inode_large inode;
@@ -892,11 +984,11 @@ int fsx_remove(ext2_ino_t dir, const char *name)
 	is_dir = LINUX_S_ISDIR(inode.i_mode);
 	if (is_dir && (remove_contents(ino, 0) || fsx_read_inode(ino, &inode)))
 		return -1;
+	if (release_inode(ino, &inode))
+		return -1;
 	err = ext2fs_unlink(FS, dir, name, ino, 0);
 	if (err)
 		return gc_fail_ext2(err, "unlinking %s", name);
-	if (release_inode(ino, &inode))
-		return -1;
 	return drop_subdir_link(dir, is_dir);
 }
 
@@ -919,74 +1011,87 @@ static int mode_ftype(unsigned mode)
 	return EXT2_FT_UNKNOWN;
 }
 
-struct swap_ctx {
-	const char *name;
+struct rename_ctx {
+	const char *from, *to;
 	ext2_ino_t ino;
-	int ftype;
 	int done;
 };
 
-static int swap_cb(struct ext2_dir_entry *dirent, int offset, int blocksize,
-		   char *buf, void *priv)
+/* Rewrites the name in place when the new one fits the entry. */
+static int rename_cb(struct ext2_dir_entry *dirent, int offset, int blocksize,
+		     char *buf, void *priv)
 {
-	struct swap_ctx *s = priv;
+	struct rename_ctx *r = priv;
 	int len = ext2fs_dirent_name_len(dirent);
+	size_t to_len = strlen(r->to);
+	unsigned int rec_len;
 
 	(void) offset;
-	(void) blocksize;
 	(void) buf;
-	if ((size_t) len != strlen(s->name) || memcmp(dirent->name, s->name, len))
+	if (dirent->inode != r->ino || (size_t) len != strlen(r->from) ||
+	    memcmp(dirent->name, r->from, len))
 		return 0;
-	dirent->inode = s->ino;
-	ext2fs_dirent_set_file_type(dirent, s->ftype);
-	s->done = 1;
+	if (ext2fs_get_rec_len(FS, dirent, &rec_len) ||
+	    rec_len < (unsigned) EXT2_DIR_REC_LEN(to_len) || rec_len > (unsigned) blocksize)
+		return DIRENT_ABORT;
+	memset(dirent->name, 0, len);
+	memcpy(dirent->name, r->to, to_len);
+	ext2fs_dirent_set_name_len(dirent, (int) to_len);
+	r->done = 1;
 	return DIRENT_CHANGED | DIRENT_ABORT;
+}
+
+/* `from` gets the name `to`, which is free. */
+static int rename_entry(ext2_ino_t dir, const char *from, const char *to,
+			ext2_ino_t ino, int ftype)
+{
+	struct ext2_inode_large d;
+	struct rename_ctx r;
+	errcode_t err;
+
+	if (fsx_read_inode(dir, &d))
+		return -1;
+	/* A linear directory: one block write renames it (the new names
+	 * are shorter than the part names, so they fit). An indexed one
+	 * files entries by name hash and needs a real link. */
+	if (!(d.i_flags & (EXT2_INDEX_FL | EXT4_INLINE_DATA_FL))) {
+		memset(&r, 0, sizeof(r));
+		r.from = from;
+		r.to = to;
+		r.ino = ino;
+		err = ext2fs_dir_iterate(FS, dir, 0, NULL, rename_cb, &r);
+		if (err)
+			return gc_fail_ext2(err, "renaming %s", from);
+		if (r.done)
+			return fsx_touch(dir);
+	}
+	/* Two names for a moment; e2fsck -p fixes a file's link count. */
+	err = ext2fs_link(FS, dir, to, ino, ftype | EXT2FS_LINK_EXPAND);
+	if (err)
+		return gc_fail_ext2(err, "linking %s", to);
+	err = ext2fs_unlink(FS, dir, from, ino, 0);
+	if (err)
+		return gc_fail_ext2(err, "unlinking %s", from);
+	return fsx_touch(dir);
 }
 
 int fsx_rename(ext2_ino_t dir, const char *from, const char *to)
 {
-	struct ext2_inode_large src, old;
+	struct ext2_inode_large src;
 	ext2_ino_t ino, old_ino;
-	struct swap_ctx s;
 	errcode_t err;
-	int ftype;
 
 	if (fsx_lookup(dir, from, &ino) || fsx_read_inode(ino, &src))
 		return -1;
-	ftype = mode_ftype(src.i_mode);
 	err = ext2fs_lookup(FS, dir, to, strlen(to), NULL, &old_ino);
-	if (err == EXT2_ET_FILE_NOT_FOUND) {
-		err = ext2fs_link(FS, dir, to, ino, ftype | EXT2FS_LINK_EXPAND);
-		if (err)
-			return gc_fail_ext2(err, "linking %s", to);
-		err = ext2fs_unlink(FS, dir, from, ino, 0);
-		if (err)
-			return gc_fail_ext2(err, "unlinking %s", from);
-		return 0;
-	}
-	if (err)
+	if (!err) {
+		if (old_ino == ino)
+			return 0;
+		/* What `to` named goes first. */
+		if (fsx_remove(dir, to))
+			return -1;
+	} else if (err != EXT2_ET_FILE_NOT_FOUND) {
 		return gc_fail_ext2(err, "looking up %s", to);
-	if (old_ino == ino)
-		return 0;
-	if (fsx_read_inode(old_ino, &old))
-		return -1;
-	/* One directory block write points the name at the new inode. */
-	memset(&s, 0, sizeof(s));
-	s.name = to;
-	s.ino = ino;
-	s.ftype = ftype;
-	err = ext2fs_dir_iterate(FS, dir, 0, NULL, swap_cb, &s);
-	if (err)
-		return gc_fail_ext2(err, "renaming %s", from);
-	if (!s.done)
-		return gc_fail("io", "%s vanished while renaming", to);
-	err = ext2fs_unlink(FS, dir, from, ino, 0);
-	if (err)
-		return gc_fail_ext2(err, "unlinking %s", from);
-	if (LINUX_S_ISDIR(old.i_mode) &&
-	    (remove_contents(old_ino, 0) || fsx_read_inode(old_ino, &old)))
-		return -1;
-	if (release_inode(old_ino, &old))
-		return -1;
-	return drop_subdir_link(dir, LINUX_S_ISDIR(old.i_mode));
+	}
+	return rename_entry(dir, from, to, ino, mode_ftype(src.i_mode));
 }

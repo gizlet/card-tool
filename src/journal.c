@@ -18,7 +18,8 @@
  * the USE_INODE_IO path, the journal writing helpers and the mount
  * headers are removed; ext2fs_run_ext3_journal() and
  * ext2fs_check_ext3_journal() are exported as gc_journal_recover() and
- * gc_journal_check(). The kernel compatibility functions that
+ * gc_journal_check(), and the latter writes the journal superblock back
+ * only if it changed it. The kernel compatibility functions that
  * e2fsck/recovery.c and e2fsck/revoke.c call are unchanged.
  */
 
@@ -613,7 +614,10 @@ errcode_t gc_journal_check(ext2_filsys fs)
 	}
 
 err:
-	ext2fs_journal_release(fs, journal, 0, retval ? 1 : 0);
+	/* gizlet-card: write the journal superblock back only when the
+	 * check changed it, so that opening a clean card writes nothing. */
+	ext2fs_journal_release(fs, journal, 0,
+			       retval || !journal->j_sb_buffer->b_dirty ? 1 : 0);
 	return retval;
 }
 

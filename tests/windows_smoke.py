@@ -1,0 +1,211 @@
+"""Runs gizlet-card.exe on Windows against the image tests/make_fixture.py
+writes: an image file, or that image attached as a disk.
+
+    python tests/windows_smoke.py --exe gizlet-card.exe --device PATH
+        --offset BYTES --work DIR --summary OUT.json [--grow]
+
+Only the Python standard library. Writes OUT.json describing what the card
+must hold afterwards; tests/windows_verify.py checks that on Linux with
+e2fsck and debugfs.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+PROFILE = "0123456789abcdef"
+HOME = f"profiles/{PROFILE}/home"
+UUID = "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
+
+
+class Card:
+    def __init__(self, exe, device, offset):
+        self.exe, self.device, self.offset = exe, device, offset
+
+    def base(self, offset=True):
+        return [self.exe, "--device", self.device] + \
+            (["--offset", str(self.offset)] if offset else [])
+
+    def run(self, op, args=None, ok=True, offset=True):
+        cmd = self.base(offset) + [op] + ([json.dumps(args)] if args is not None else [])
+        p = subprocess.run(cmd, capture_output=True)
+        out = p.stdout.decode("utf-8")
+        lines = out.splitlines()
+        if len(lines) != 1:
+            fail(f"{op}: expected one line, got {out!r} {p.stderr!r}")
+        r = json.loads(lines[0])
+        if p.returncode != (0 if r["ok"] else 1):
+            fail(f"{op}: exit code {p.returncode} for {r}")
+        if ok and not r["ok"]:
+            fail(f"{op} {args}: {r['error']}")
+        print(f"{op}: {json.dumps(r, ensure_ascii=False)[:300]}", flush=True)
+        return r.get("result") if r["ok"] else r["error"]
+
+    def serve(self, requests):
+        text = "".join(json.dumps(dict(r, id=i + 1)) + "\n" for i, r in enumerate(requests))
+        p = subprocess.run(self.base() + ["serve"], input=text.encode(), capture_output=True)
+        if p.returncode != 0:
+            fail(f"serve exited {p.returncode}: {p.stderr!r}")
+        events = [json.loads(l) for l in p.stdout.decode("utf-8").splitlines()]
+        progress = [e for e in events if "progress" in e]
+        results = [e for e in events if "progress" not in e]
+        if [e["id"] for e in results] != list(range(1, len(requests) + 1)):
+            fail(f"serve: responses {results}")
+        for e in results:
+            if not e["ok"]:
+                fail(f"serve: {e}")
+        print(f"serve: {len(results)} responses, {len(progress)} progress events", flush=True)
+        return [e["result"] for e in results], progress
+
+
+def fail(msg):
+    print(f"FAIL: {msg}", flush=True)
+    sys.exit(1)
+
+
+def expect(cond, msg):
+    if not cond:
+        fail(msg)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def write_random(path, size):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(os.urandom(size))
+    return sha256(path)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exe", required=True)
+    ap.add_argument("--device", required=True)
+    ap.add_argument("--offset", type=int, required=True)
+    ap.add_argument("--work", required=True)
+    ap.add_argument("--summary", required=True)
+    ap.add_argument("--grow", action="store_true")
+    a = ap.parse_args()
+    work = os.path.abspath(a.work)
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    card = Card(os.path.abspath(a.exe), a.device, a.offset)
+    summary = {"files": {}, "absent": [], "grown_blocks": None}
+
+    if a.grow:
+        r = card.run("grow", offset=False)
+        expect(r["grown"] is True, f"grow: {r}")
+        summary["grown_blocks"] = r["blocks"]
+        card.run("grow", ok=False)  # with --offset: refused
+        expect(card.run("grow", offset=False)["grown"] is False, "grow twice")
+
+    r = card.run("open")
+    expect((r["state"], r["writable"], r["uuid"]) == ("clean", True, UUID), f"open: {r}")
+    info = card.run("info")
+    expect(info["profiles"] == [{"id": PROFILE, "name": "Xiao Ming"}], f"profiles: {info['profiles']}")
+    expect(card.run("check") == {"ok": True, "problems": []}, "check")
+
+    # stage, in one serve session with progress events.
+    pkg_dir = os.path.join(work, "packages")
+    name = "io.gizlet.hello-0.1.0-aarch64-unknown-linux-gnu-lite.gzl"
+    pkg = os.path.join(pkg_dir, name)
+    size = 6 * 1024 * 1024 + 123
+    digest = write_random(pkg, size)
+    sysdir = os.path.join(pkg_dir, "system-v0.5.1")
+    sys_files = {"manifest.json": 1000, "manifest.json.sig": 64,
+                 "runtime/gizlet-runtime-1.sqfs": 200000,
+                 "launcher/gizlet-launcher-0.5.1.gizlet": 100000}
+    for rel, n in sys_files.items():
+        summary["files"][f"device/inbox/system-v0.5.1/{rel}"] = \
+            write_random(os.path.join(sysdir, *rel.split("/")), n)
+    plan = {"schema": 1, "id": "20261207T093012Z-7f3a", "from": "windows smoke test",
+            "created": "2026-12-07T09:30:12Z", "changes": [
+                {"op": "install", "file": name, "id": "io.gizlet.hello", "version": "0.1.0",
+                 "kind": "app", "size": size, "sha256": digest},
+                {"op": "system", "tag": "v0.5.1", "dir": "system-v0.5.1"}]}
+    files = [{"name": name, "src": pkg, "size": size, "sha256": digest}]
+    dirs = [{"name": "system-v0.5.1", "src": sysdir}]
+    results, progress = card.serve([
+        {"op": "open"},
+        {"op": "stage", "plan": plan, "files": files, "dirs": dirs},
+        {"op": "info"},
+        {"op": "close"},
+    ])
+    expect(results[1]["verified"] is True, f"stage: {results[1]}")
+    expect(progress and all(p["progress"]["done"] <= p["progress"]["total"] for p in progress),
+           "stage progress")
+    expect(results[2]["plan"] == plan, "info shows the staged plan")
+    expect(results[3]["check"]["ok"] is True, f"close: {results[3]}")
+    summary["files"][f"device/inbox/{name}"] = digest
+    summary["plan"] = plan
+
+    # put: a folder with Chinese names, a system file and a link.
+    src = os.path.join(work, "src", "照片")
+    photo = write_random(os.path.join(src, "晴天.jpg"), 3 * 1024 * 1024 + 7)
+    note = write_random(os.path.join(src, "sub", "note.txt"), 999)
+    with open(os.path.join(src, "desktop.ini"), "w") as f:
+        f.write("[.ShellClassInfo]\n")
+    linked = True
+    try:
+        os.symlink(os.path.join(src, "晴天.jpg"), os.path.join(src, "link.jpg"))
+    except OSError:
+        linked = False
+    r = card.run("put", {"src": src, "path": HOME})
+    expect((r["files"], r["bytes"]) == (2, 3 * 1024 * 1024 + 7 + 999), f"put: {r}")
+    reasons = sorted((s["path"], s["reason"]) for s in r["skipped"])
+    want = [("照片/desktop.ini", "system")] + ([("照片/link.jpg", "link")] if linked else [])
+    expect(reasons == sorted(want), f"put skipped: {reasons}")
+    r = card.run("put", {"src": os.path.join(src, "晴天.jpg"), "path": HOME + "/照片"})
+    entries = card.run("ls", {"path": HOME + "/照片"})["entries"]
+    expect([(e["name"], e["type"]) for e in entries] ==
+           [("sub", "dir"), ("晴天 (2).jpg", "file"), ("晴天.jpg", "file")], f"ls: {entries}")
+    summary["files"][f"{HOME}/照片/晴天.jpg"] = photo
+    summary["files"][f"{HOME}/照片/晴天 (2).jpg"] = photo
+
+    # get: Windows names, case collisions, links and FIFOs skipped.
+    out = os.path.join(work, "out-case")
+    args = {"path": HOME + "/Case", "dest": out}
+    if sys.platform != "win32":
+        args["names"] = "windows"  # the default on Windows
+    r = card.run("get", args)
+    expect((r["files"], r["skipped"]) == (3, 2), f"get Case: {r}")
+    got = {n: open(os.path.join(out, n), "rb").read() for n in os.listdir(out)}
+    expect(got == {"12_30 note.txt": b"half past twelve\n", "A.txt": b"upper A\n",
+                   "a (2).txt": b"lower a\n"}, f"get Case: {sorted(got)}")
+    out = os.path.join(work, "out-photos")
+    r = card.run("get", {"path": HOME + "/照片", "dest": out, "names": "windows"})
+    expect(r["files"] == 3, f"get photos: {r}")
+    expect(sha256(os.path.join(out, "晴天.jpg")) == photo, "photo round trip")
+    expect(sha256(os.path.join(out, "sub", "note.txt")) == note, "note round trip")
+    expect(card.run("get", {"path": HOME + "/照片", "dest": out}, ok=False)["code"] == "exists",
+           "get onto an existing path")
+
+    # rm, path rules.
+    card.run("rm", {"path": HOME + "/照片/sub"})
+    entries = card.run("ls", {"path": HOME + "/照片"})["entries"]
+    expect("sub" not in [e["name"] for e in entries], "rm")
+    summary["absent"].append(f"{HOME}/照片/sub")
+    for bad in ("device", HOME + "/../apps", HOME, HOME + "/Case/link/inbox"):
+        expect(card.run("rm", {"path": bad}, ok=False)["code"] == "forbidden", f"rm {bad}")
+
+    r = card.run("close")
+    expect(r["check"]["ok"] is True, f"close: {r}")
+    r = card.run("open")
+    expect((r["state"], r["writable"]) == ("clean", True), f"reopen: {r}")
+    with open(a.summary, "w", encoding="utf-8") as f:
+        json.dump(summary, f, ensure_ascii=False, indent=1)
+    print("windows smoke test passed", flush=True)
+
+
+if __name__ == "__main__":
+    main()

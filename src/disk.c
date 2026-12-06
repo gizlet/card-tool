@@ -349,6 +349,29 @@ void disk_close(void)
 
 #endif
 
+/*
+ * Test hook: with GIZLET_CARD_TEST_CRASH_AFTER=N in the environment the
+ * process exits with status 99 instead of making its (N+1)th write, as if
+ * the card had been pulled. tests/test_card.py uses it to check that a
+ * write cut short at any point is one e2fsck -p repairs.
+ */
+static void test_crash_point(void)
+{
+	static long long left = -2;
+
+	if (left == -2) {
+		const char *e = getenv("GIZLET_CARD_TEST_CRASH_AFTER");
+
+		left = e && *e ? atoll(e) : -1;
+	}
+	if (left == 0) {
+		fflush(stdout);
+		_exit(99);
+	}
+	if (left > 0)
+		left--;
+}
+
 errcode_t disk_read(long long pos, void *buf, size_t len)
 {
 	unsigned char *out = buf;
@@ -387,6 +410,7 @@ errcode_t disk_write(long long pos, const void *buf, size_t len)
 		return EROFS;
 	if (d.limit && (pos < d.base || pos + (long long) len > d.base + d.limit))
 		return EXT2_ET_BAD_BLOCK_NUM;
+	test_crash_point();
 	if (d.align <= 1) {
 		err = raw_io(1, pos, (void *) buf, len);
 		if (!err)
