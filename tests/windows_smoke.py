@@ -88,6 +88,8 @@ def write_random(path, size):
 
 
 def main():
+    # The Windows console's code page cannot print the Chinese names.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True)
     ap.add_argument("--device", required=True)
