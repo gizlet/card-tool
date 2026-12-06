@@ -1,0 +1,1149 @@
+"""gizlet-card tests. Run through scripts/test.sh."""
+
+import json
+import os
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+import unicodedata
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from lib import (BIN, GiB, HOME, IMAGE, MiB, P3_START, PROFILE, UUID, Failure,
+                 Serve, cat, check, debugfs, dumpe2fs_h, eq, fresh_dir, fsck,
+                 fsck_preen, gc, ls_tree, main, make_disk, mbr, mkfs, patch_sb,
+                 path, read_sb, run, sb_state, sha256_file, test, tool,
+                 write_random)
+
+VALID_FS = 1
+ERROR_FS = 2
+
+
+def base_fs(name="base.img", size=256 * MiB):
+    """A fresh synthetic data filesystem, cached."""
+    cached = path("cache-" + name)
+    if not os.path.exists(cached):
+        mkfs(cached, size)
+    img = path(name)
+    shutil.copyfile(cached, img)
+    return img
+
+
+def tree_snapshot(img, root, offset=0):
+    """Listing plus file hashes below root, to prove nothing else changed."""
+    import hashlib
+    t = ls_tree(img, root, offset)
+    return {k: (v, hashlib.sha256(cat(img, f"/{root}/{k}", offset)).hexdigest()
+                if v[0] & 0o170000 == 0o100000 else None)
+            for k, v in t.items()}
+
+
+def make_host_tree(root, layout):
+    """layout: {relative path: bytes or None (directory)}."""
+    for rel, data in layout.items():
+        p = os.path.join(root, rel)
+        if data is None:
+            os.makedirs(p, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+
+
+def system_dir(root, tag="v0.5.1"):
+    d = os.path.join(root, f"system-{tag}")
+    make_host_tree(d, {
+        "manifest.json": json.dumps({"tag": tag, "ota": {
+            "runtime": {"path": "runtime/gizlet-runtime-1.sqfs"},
+            "launcher": {"path": "launcher/gizlet-launcher-0.5.1.gizlet"}}}).encode(),
+        "manifest.json.sig": b"sig" * 21,
+        "runtime/gizlet-runtime-1.sqfs": os.urandom(300000),
+        "launcher/gizlet-launcher-0.5.1.gizlet": os.urandom(200000),
+    })
+    return d
+
+
+def package(root, name, size, seed):
+    p = os.path.join(root, name)
+    sha = write_random(p, size, seed)
+    return {"name": name, "src": p, "size": size, "sha256": sha}
+
+
+def plan_for(files, dirs=(), uninstall=()):
+    changes = [{"op": "uninstall", "id": u, "kind": "app"} for u in uninstall]
+    for f in files:
+        changes.append({"op": "install", "file": f["name"], "id": f["name"].split("-")[0],
+                        "version": "1.0.0", "kind": "app", "size": f["size"],
+                        "sha256": f["sha256"], "repo": "github.com/gizlet/x",
+                        "repository_id": 901234567, "channel": "stable",
+                        "favorite": True})
+    for d in dirs:
+        changes.append({"op": "system", "tag": d["name"][len("system-"):], "dir": d["name"]})
+    return {"schema": 1, "id": "20261207T093012Z-7f3a", "from": "gizlet-card tests",
+            "created": "2026-12-07T09:30:12Z", "changes": changes}
+
+
+# ---------------------------------------------------------------- open
+
+@test
+def test_open_and_check():
+    img = base_fs()
+    r = gc("open", dev=img)
+    eq(r["state"], "clean")
+    eq(r["writable"], True)
+    eq(r["block_size"], 4096)
+    eq(r["uuid"], UUID)
+    check(r["free_bytes"] > 100 * MiB, "free bytes")
+    r = gc("check", dev=img)
+    eq(r, {"ok": True, "problems": []})
+    # The handheld's figure: statvfs f_bavail = free - reserved - min(2%, 4096 blocks).
+    info = dumpe2fs_h(img)
+    free = int(info["Free blocks"]) - int(info["Reserved block count"]) - \
+        min(int(info["Block count"]) // 50, 4096)
+    eq(gc("open", dev=img)["free_bytes"], free * 4096, "free_bytes")
+    # Opening and reading change nothing.
+    with open(img, "rb") as f:
+        before = f.read()
+    gc("info", dev=img)
+    gc("ls", {"path": HOME}, dev=img)
+    with open(img, "rb") as f:
+        eq(f.read() == before, True, "read-only operations wrote to the card")
+
+
+@test
+def test_open_rejects():
+    img = path("other-uuid.img")
+    mkfs(img, 64 * MiB, uuid="00010203-0405-0607-0809-0a0b0c0d0e0f")
+    e = gc("open", dev=img, ok="invalid")
+    check("UUID" in e["message"], e["message"])
+    eq(gc("open", dev=img, extra=["--any-uuid"])["state"], "clean")
+    gc("info", dev=img, ok="invalid")
+    zeros = path("zeros.img")
+    with open(zeros, "wb") as f:
+        f.truncate(8 * MiB)
+    gc("open", dev=zeros, ok="invalid")
+    gc("open", dev=path("missing.img"), ok="not_found")
+    # A feature libext2fs does not know.
+    img = base_fs()
+    patch_sb(img, 0, lambda sb: struct.pack_into(
+        "<I", sb, 0x60, struct.unpack_from("<I", sb, 0x60)[0] | 0x40000000))
+    gc("open", dev=img, ok="unsupported")
+    # A filesystem larger than its partition.
+    disk = path("disk-small-part.img")
+    make_disk(disk, base_fs(), 700 * MiB)
+    with open(disk, "r+b") as f:
+        f.write(mbr([(0x0E, 32768, 131072), (0x83, 163840, 524288), (0x83, P3_START, 1000)]))
+    gc("open", dev=disk, offset=P3_START * 512, ok="invalid")
+
+
+@test
+def test_readonly_device():
+    if os.geteuid() == 0:
+        return "skipped as root"
+    img = base_fs()
+    os.chmod(img, 0o444)
+    try:
+        r = gc("open", dev=img)
+        eq((r["state"], r["writable"]), ("clean", False))
+        src = path("ro.txt")
+        with open(src, "w") as f:
+            f.write("x")
+        gc("put", {"src": src, "path": HOME}, dev=img, ok="forbidden")
+        gc("stage", {"plan": None}, dev=img, ok="forbidden")
+    finally:
+        os.chmod(img, 0o644)
+
+
+# ---------------------------------------------------------------- info
+
+@test
+def test_info():
+    img = base_fs()
+    d = fresh_dir("info")
+    files = {
+        "app.json": json.dumps({"id": "io.gizlet.hello", "version": "0.1.0", "name": "hello"}),
+        "svc.json": json.dumps({"id": "io.gizlet.share", "version": "1.0.3"}),
+        "bad.json": "{not json",
+        "origins.json": json.dumps({"io.gizlet.hello": {"repo": "github.com/gizlet/hello",
+                                                        "repository_id": 1, "channel": "stable"}}),
+        "info.json": json.dumps({"schema": 1, "model": "R36S V30", "tier": "lite", "inbox": 1}),
+        "plan.json": json.dumps({"schema": 1, "id": "p1", "changes": []}),
+        "results.json": json.dumps({"schema": 1, "plan": "p0", "finished": None, "results": []}),
+        "pkg.gzl": "x" * 5000,
+        "other.ini": "created = 5\nname =  Xiao Hong \n",
+    }
+    for name, text in files.items():
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+    second = "fedcba9876543210"
+    debugfs(img, [
+        "mkdir /device/packages", "mkdir /device/packages/apps",
+        "mkdir /device/packages/services", "mkdir /device/store", "mkdir /device/inbox",
+        "mkdir /device/packages/apps/io.gizlet.hello",
+        f"write {d}/app.json /device/packages/apps/io.gizlet.hello/manifest.json",
+        "mkdir /device/packages/apps/io.gizlet.broken",
+        f"write {d}/bad.json /device/packages/apps/io.gizlet.broken/manifest.json",
+        "mkdir /device/packages/apps/.staging",
+        f"write {d}/app.json /device/packages/apps/.staging/manifest.json",
+        "mkdir /device/packages/services/io.gizlet.share",
+        f"write {d}/svc.json /device/packages/services/io.gizlet.share/manifest.json",
+        f"write {d}/origins.json /device/store/origins.json",
+        f"write {d}/info.json /device/info.json",
+        f"write {d}/plan.json /device/inbox/plan.json",
+        f"write {d}/results.json /device/inbox/results.json",
+        f"write {d}/pkg.gzl /device/inbox/a-1.0.0-aarch64-unknown-linux-gnu-lite.gzl",
+        "mkdir /device/inbox/system-v0.5.1",
+        f"write {d}/pkg.gzl /device/inbox/system-v0.5.1/manifest.json",
+        f"mkdir /profiles/{second}", f"write {d}/other.ini /profiles/{second}/profile.ini",
+        "mkdir /profiles/.new-0000000000000000",
+        "mkdir /profiles/aaaaaaaaaaaaaaaa",
+    ], write=True)
+    r = gc("info", dev=img)
+    eq(sorted((p["kind"], p["id"]) for p in r["packages"]),
+       [("app", "io.gizlet.hello"), ("service", "io.gizlet.share")])
+    eq([p["manifest"] for p in r["packages"] if p["id"] == "io.gizlet.hello"][0],
+       json.loads(files["app.json"]))
+    eq(r["origins"], json.loads(files["origins.json"]))
+    eq(r["info"], json.loads(files["info.json"]))
+    eq(r["plan"], json.loads(files["plan.json"]))
+    eq(r["results"], json.loads(files["results.json"]))
+    eq(sorted((e["name"], e["bytes"]) for e in r["inbox"]),
+       [("a-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 5000), ("plan.json", len(files["plan.json"])),
+        ("results.json", len(files["results.json"])), ("system-v0.5.1", 5000)])
+    eq(r["profiles"], [{"id": PROFILE, "name": "Xiao Ming"}, {"id": second, "name": "Xiao Hong"}])
+    eq(r["free_bytes"], gc("open", dev=img)["free_bytes"])
+    # Without device/store, info.json and the inbox.
+    r = gc("info", dev=base_fs())
+    eq((r["packages"], r["origins"], r["info"], r["plan"], r["results"], r["inbox"]),
+       ([], {}, None, None, None, []))
+
+
+# ---------------------------------------------------------------- stage
+
+@test
+def test_stage():
+    img = base_fs()
+    d = fresh_dir("stage")
+    outside = tree_snapshot(img, "profiles")
+    files = [package(d, "io.gizlet.live-0.9.1-aarch64-unknown-linux-gnu-lite.gzl", 3 * MiB + 17, 1),
+             package(d, "io.gizlet.hello-0.1.0-aarch64-unknown-linux-gnu-lite.gzl", 4096, 2)]
+    sysdir = system_dir(d)
+    dirs = [{"name": "system-v0.5.1", "src": sysdir}]
+    plan = plan_for(files, dirs, uninstall=["io.gizlet.old"])
+    s = Serve(img)
+    r, progress = s.request("stage", plan=plan, files=files, dirs=dirs)
+    total = sum(f["size"] for f in files) + sum(
+        os.path.getsize(os.path.join(dp, n)) for dp, _, ns in os.walk(sysdir) for n in ns)
+    eq(r, {"written": total, "verified": True})
+    check(progress, "progress events")
+    check(all(set(p) == {"done", "total", "name"} for p in progress), "progress fields")
+    check(all(p["done"] <= p["total"] for p in progress), "done <= total")
+    eq(s.request("close")[0]["check"], {"ok": True, "problems": []})
+    eq(s.finish(), 0)
+    eq(sb_state(img) & VALID_FS, VALID_FS, "valid flag restored")
+    fsck(img)
+    tree = ls_tree(img, "device/inbox")
+    eq(sorted(tree), sorted([f["name"] for f in files] + ["plan.json", "system-v0.5.1",
+        "system-v0.5.1/manifest.json", "system-v0.5.1/manifest.json.sig",
+        "system-v0.5.1/runtime", "system-v0.5.1/runtime/gizlet-runtime-1.sqfs",
+        "system-v0.5.1/launcher", "system-v0.5.1/launcher/gizlet-launcher-0.5.1.gizlet"]))
+    for name, (mode, uid, gid, size) in tree.items():
+        want = 0o40700 if mode & 0o40000 else 0o100600
+        eq((mode, uid, gid), (want, 0, 0), f"owner and mode of {name}")
+    inbox = ls_tree(img, "device")["inbox"]
+    eq(inbox[:3], (0o40700, 0, 0), "inbox")
+    eq(json.loads(cat(img, "/device/inbox/plan.json")), plan)
+    for f in files:
+        import hashlib
+        eq(hashlib.sha256(cat(img, f"/device/inbox/{f['name']}")).hexdigest(), f["sha256"])
+    eq(cat(img, "/device/inbox/system-v0.5.1/runtime/gizlet-runtime-1.sqfs"),
+       open(os.path.join(sysdir, "runtime/gizlet-runtime-1.sqfs"), "rb").read())
+    eq(tree_snapshot(img, "profiles"), outside, "profiles/ unchanged")
+    gc("info", dev=img)  # parses the staged plan
+    eq(gc("info", dev=img)["plan"], plan)
+
+    # Garbage the handheld or a cut-short write left, and results.json.
+    g = fresh_dir("stage-garbage")
+    with open(os.path.join(g, "x"), "w") as f:
+        f.write("garbage")
+    debugfs(img, [f"write {g}/x /device/inbox/.leftover.gzl.part", f"write {g}/x /device/inbox/junk",
+                  "mkdir /device/inbox/system-v0.4.0", f"write {g}/x /device/inbox/system-v0.4.0/m",
+                  f"write {g}/x /device/inbox/results.json"], write=True)
+    # Same files again plus a new one: only the new one is written.
+    new = package(d, "io.gizlet.more-2.0.0-aarch64-unknown-linux-gnu-lite.gzl", 100000, 3)
+    plan2 = plan_for(files + [new], dirs)
+    r = gc("stage", {"plan": plan2, "files": files + [new], "dirs": dirs}, dev=img)
+    eq(r, {"written": new["size"], "verified": True})
+    fsck(img)
+    eq(sorted(n for n in ls_tree(img, "device/inbox") if "/" not in n),
+       sorted([f["name"] for f in files] + [new["name"], "plan.json", "results.json",
+                                            "system-v0.5.1"]))
+    eq(json.loads(cat(img, "/device/inbox/plan.json")), plan2)
+
+    # A changed file with the same name is replaced.
+    changed = package(d, files[1]["name"], 4096, 9)
+    r = gc("stage", {"plan": plan_for([changed]), "files": [changed]}, dev=img)
+    eq(r["written"], 4096)
+    eq(sorted(ls_tree(img, "device/inbox")), sorted([changed["name"], "plan.json", "results.json"]))
+    fsck(img)
+
+    # No plan: plan.json goes, and with it everything else but results.json.
+    r = gc("stage", {"plan": None, "files": [], "dirs": []}, dev=img)
+    eq(r, {"written": 0, "verified": True})
+    eq(sorted(ls_tree(img, "device/inbox")), ["results.json"])
+    fsck(img)
+    eq(tree_snapshot(img, "profiles"), outside, "profiles/ unchanged")
+
+
+@test
+def test_stage_rejects():
+    img = base_fs()
+    d = fresh_dir("stage-rejects")
+    f = package(d, "a-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 10000, 4)
+    with open(img, "rb") as fh:
+        before = fh.read()
+    bad_sha = dict(f, sha256="0" * 64)
+    gc("stage", {"plan": plan_for([bad_sha]), "files": [bad_sha]}, dev=img, ok="checksum")
+    bad_size = dict(f, size=9999)
+    gc("stage", {"plan": None, "files": [bad_size]}, dev=img, ok="checksum")
+    gc("stage", {"plan": None, "files": [dict(f, src=path("nope"))]}, dev=img, ok="not_found")
+    for name in ("../x.gzl", "a/b.gzl", ".hidden.gzl", "plan.json", "results.json", "", "x" * 250):
+        gc("stage", {"plan": None, "files": [dict(f, name=name)]}, dev=img, ok="invalid")
+    gc("stage", {"plan": plan_for([f]), "files": []}, dev=img, ok="invalid")
+    other = dict(f, sha256="1" * 64)
+    gc("stage", {"plan": plan_for([other]), "files": [f]}, dev=img, ok="invalid")
+    gc("stage", {"plan": {"changes": [{"op": "system", "dir": "system-v9"}]}}, dev=img, ok="invalid")
+    gc("stage", {"plan": [1], "files": []}, dev=img, ok="invalid")
+    gc("stage", {"plan": None, "files": [f, f]}, dev=img, ok="invalid")
+    with open(img, "rb") as fh:
+        eq(fh.read() == before, True, "a rejected stage wrote to the card")
+
+
+@test
+def test_stage_no_space():
+    img = base_fs("small.img", 64 * MiB)
+    d = fresh_dir("stage-space")
+    free = gc("open", dev=img)["free_bytes"]
+    f = package(d, "big-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", free + 4096, 5)
+    with open(img, "rb") as fh:
+        before = fh.read()
+    e = gc("stage", {"plan": plan_for([f]), "files": [f]}, dev=img, ok="no_space")
+    eq(e["free"], free)
+    check(e["needed"] > free, "needed")
+    with open(img, "rb") as fh:
+        eq(fh.read() == before, True, "no_space wrote to the card")
+    small = package(d, "small-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", free // 2, 6)
+    gc("stage", {"plan": plan_for([small]), "files": [small]}, dev=img)
+    fsck(img)
+
+
+@test
+def test_stage_keep():
+    """Entries without src keep what the inbox already has."""
+    import hashlib
+    img = base_fs()
+    d = fresh_dir("stage-keep")
+    a = package(d, "a-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 300000, 31)
+    x = package(d, "x-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 5000, 32)
+    sysdir = {"name": "system-v0.5.1", "src": system_dir(d)}
+    gc("stage", {"plan": plan_for([a, x], [sysdir]), "files": [a, x], "dirs": [sysdir]}, dev=img)
+    sys_before = tree_snapshot(img, "device/inbox/system-v0.5.1")
+
+    # A and the system update kept, B new, X no longer named.
+    kept_a = {k: a[k] for k in ("name", "size", "sha256")}
+    kept_dir = {"name": "system-v0.5.1"}
+    b = package(d, "b-2.0.0-aarch64-unknown-linux-gnu-lite.gzl", 70000, 33)
+    plan = plan_for([kept_a, b], [kept_dir])
+    s = Serve(img)
+    r, progress = s.request("stage", plan=plan, files=[kept_a, b], dirs=[kept_dir])
+    eq(r, {"written": b["size"], "verified": True})
+    check(progress and progress[-1]["done"] == progress[-1]["total"], f"progress: {progress[-3:]}")
+    eq(s.request("close")[0]["check"]["ok"], True)
+    eq(s.finish(), 0)
+    fsck(img)
+    eq(sorted(n for n in ls_tree(img, "device/inbox") if "/" not in n),
+       sorted([a["name"], b["name"], "plan.json", "system-v0.5.1"]))
+    eq(hashlib.sha256(cat(img, f"/device/inbox/{a['name']}")).hexdigest(), a["sha256"])
+    eq(tree_snapshot(img, "device/inbox/system-v0.5.1"), sys_before, "kept directory unchanged")
+    eq(json.loads(cat(img, "/device/inbox/plan.json")), plan)
+    # "src": null means the same as no src.
+    gc("stage", {"plan": plan, "files": [dict(kept_a, src=None), dict(b, src=None)],
+                 "dirs": [dict(kept_dir, src=None)]}, dev=img)
+    eq(json.loads(cat(img, "/device/inbox/plan.json")), plan)
+
+    with open(img, "rb") as fh:
+        before = fh.read()
+    # Missing, a different SHA-256, a different size, a directory missing.
+    gone = {"name": "gone-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", "size": 10, "sha256": "0" * 64}
+    gc("stage", {"plan": None, "files": [gone]}, dev=img, ok="not_found")
+    gc("stage", {"plan": None, "files": [dict(kept_a, sha256="1" * 64)]}, dev=img, ok="checksum")
+    gc("stage", {"plan": None, "files": [dict(kept_a, size=a["size"] + 1)]}, dev=img, ok="checksum")
+    gc("stage", {"plan": None, "dirs": [{"name": "system-v9.9.9"}]}, dev=img, ok="not_found")
+    gc("stage", {"plan": None, "files": [{"name": "system-v0.5.1", "size": 1, "sha256": "0" * 64}]},
+       dev=img, ok="checksum")
+    gc("stage", {"plan": None, "dirs": [{"name": a["name"]}]}, dev=img, ok="not_found")
+    # The plan must still agree with a kept entry.
+    gc("stage", {"plan": plan_for([dict(kept_a, sha256="2" * 64)]), "files": [kept_a]},
+       dev=img, ok="invalid")
+    gc("stage", {"plan": plan_for([kept_a]), "files": [dict(kept_a, src=5)]}, dev=img, ok="invalid")
+    with open(img, "rb") as fh:
+        eq(fh.read() == before, True, "a rejected stage wrote to the card")
+
+    # A kept directory may hold only regular files and directories.
+    debugfs(img, ["symlink /device/inbox/system-v0.5.1/link /device"], write=True)
+    gc("stage", {"plan": None, "files": [kept_a], "dirs": [kept_dir]}, dev=img, ok="invalid")
+    fsck(img)
+
+
+# ---------------------------------------------------------------- files
+
+def nfd(s):
+    return unicodedata.normalize("NFD", s)
+
+
+@test
+def test_put_ls_get_rm():
+    img = base_fs()
+    src = fresh_dir("put-src")
+    music = os.path.join(src, "Music")
+    layout = {
+        "Music/晴天.mp3": os.urandom(5000),
+        "Music/sub/b.txt": b"hello\n",
+        "Music/empty": None,
+        "Music/._晴天.mp3": b"apple double",
+        "Music/.DS_Store": b"ds",
+        "Music/sub/Thumbs.db": b"t",
+        "Music/sub/Desktop.ini": b"d",
+        "Music/.hidden": b"kept",
+        "Music/" + nfd("Café.txt"): b"nfd name",
+    }
+    make_host_tree(src, layout)
+    os.symlink("晴天.mp3", os.path.join(music, "link.mp3"))
+    os.mkfifo(os.path.join(music, "fifo"))
+    outside = tree_snapshot(img, "device")
+    r = gc("put", {"src": music, "path": HOME}, dev=img)
+    eq((r["files"], r["bytes"]), (4, 5000 + 6 + 4 + 8))
+    eq(sorted((s["path"], s["reason"]) for s in r["skipped"]), sorted([
+        ("Music/._晴天.mp3", "system"), ("Music/.DS_Store", "system"),
+        ("Music/sub/Thumbs.db", "system"), ("Music/sub/Desktop.ini", "system"),
+        ("Music/link.mp3", "link"), ("Music/fifo", "special")]))
+    fsck(img)
+    eq(sb_state(img) & VALID_FS, VALID_FS)
+    tree = ls_tree(img, HOME)
+    eq(sorted(tree), sorted(["Music", "Music/晴天.mp3", "Music/sub", "Music/sub/b.txt", "Music/empty",
+                             "Music/.hidden", "Music/Café.txt"]))
+    check("Music/" + nfd("Café.txt") not in tree or nfd("Café.txt") == "Café.txt", "NFC")
+    for name, (mode, uid, gid, size) in tree.items():
+        want = 0o40755 if mode & 0o40000 else 0o100644
+        eq((mode, uid, gid), (want, 0, 0), f"owner and mode of {name}")
+    eq(cat(img, f"/{HOME}/Music/晴天.mp3"), layout["Music/晴天.mp3"])
+    eq(tree_snapshot(img, "device"), outside, "device/ unchanged")
+
+    ls = gc("ls", {"path": HOME + "/Music"}, dev=img)["entries"]
+    eq([(e["name"], e["type"], e["bytes"]) for e in ls], [
+        (".hidden", "file", 4), ("Café.txt", "file", 8), ("empty", "dir", 0),
+        ("sub", "dir", 0), ("晴天.mp3", "file", 5000)])
+    mtime = int(os.lstat(os.path.join(music, "晴天.mp3")).st_mtime)
+    eq([e["mtime"] for e in ls if e["name"] == "晴天.mp3"], [mtime], "mtime kept")
+
+    # The same folder again: "Music (2)"; the same file again: "晴天 (2).mp3".
+    gc("put", {"src": music, "path": HOME}, dev=img)
+    gc("put", {"src": os.path.join(music, "晴天.mp3"), "path": HOME + "/Music"}, dev=img)
+    gc("put", {"src": os.path.join(music, "晴天.mp3"), "path": HOME + "/Music"}, dev=img)
+    names = [e["name"] for e in gc("ls", {"path": HOME}, dev=img)["entries"]]
+    eq(names, ["Music", "Music (2)"])
+    names = [e["name"] for e in gc("ls", {"path": HOME + "/Music"}, dev=img)["entries"]]
+    check({"晴天 (2).mp3", "晴天 (3).mp3"} <= set(names), names)
+    fsck(img)
+
+    # Out again.
+    out = path("put-out")
+    shutil.rmtree(out, ignore_errors=True)
+    r = gc("get", {"path": HOME + "/Music", "dest": out, "names": "macos"}, dev=img)
+    eq((r["files"], r["skipped"]), (6, 0))
+    eq(open(os.path.join(out, "晴天.mp3"), "rb").read(), layout["Music/晴天.mp3"])
+    eq(open(os.path.join(out, "sub", "b.txt"), "rb").read(), b"hello\n")
+    check(os.path.isdir(os.path.join(out, "empty")), "empty folder")
+    eq(int(os.path.getmtime(os.path.join(out, "晴天.mp3"))), mtime, "mtime out")
+    gc("get", {"path": HOME + "/Music", "dest": out}, dev=img, ok="exists")
+    one = path("one.mp3")
+    if os.path.exists(one):
+        os.remove(one)
+    eq(gc("get", {"path": HOME + "/Music/晴天.mp3", "dest": one}, dev=img)["files"], 1)
+    eq(open(one, "rb").read(), layout["Music/晴天.mp3"])
+
+    # Remove a file and a tree.
+    free0 = gc("open", dev=img)["free_bytes"]
+    gc("rm", {"path": HOME + "/Music/晴天 (2).mp3"}, dev=img)
+    gc("rm", {"path": HOME + "/Music (2)"}, dev=img)
+    gc("rm", {"path": HOME + "/Music (2)"}, dev=img, ok="not_found")
+    eq([e["name"] for e in gc("ls", {"path": HOME}, dev=img)["entries"]], ["Music"])
+    check(gc("open", dev=img)["free_bytes"] > free0, "space comes back")
+    fsck(img)
+    gc("rm", {"path": HOME + "/Music"}, dev=img)
+    eq(gc("ls", {"path": HOME}, dev=img)["entries"], [])
+    fsck(img)
+    eq(tree_snapshot(img, "device"), outside, "device/ unchanged")
+
+
+@test
+def test_put_too_long_and_no_space():
+    img = base_fs("small.img", 64 * MiB)
+    src = fresh_dir("put-long")
+    # U+0958 is 3 bytes and has no composed form: NFC doubles it to 6.
+    long_name = "क़" * 80 + ".txt"
+    try:
+        with open(os.path.join(src, long_name), "w") as f:
+            f.write("x")
+        made = True
+    except OSError:
+        made = False
+    if made:
+        r = gc("put", {"src": src, "path": HOME}, dev=img)
+        eq([s["reason"] for s in r["skipped"]], ["too_long"])
+        fsck(img)
+    free = gc("open", dev=img)["free_bytes"]
+    big = path("big.bin")
+    with open(big, "wb") as f:
+        f.truncate(free + 1)
+    with open(img, "rb") as fh:
+        before = fh.read()
+    e = gc("put", {"src": big, "path": HOME}, dev=img, ok="no_space")
+    eq(e["free"], free)
+    check(e["needed"] > free, "needed")
+    with open(img, "rb") as fh:
+        eq(fh.read() == before, True, "no_space wrote to the card")
+    return "" if made else "long names not supported by this host filesystem"
+
+
+@test
+def test_get_names():
+    img = base_fs()
+    src = fresh_dir("names-src")
+    names = ["12:30 录音.mp3", "a.txt", 'q?"<>|*.txt', "CON.txt", "trail.", "back\\slash",
+             "a (2).txt"]
+    made = []
+    for n in names:
+        try:
+            with open(os.path.join(src, n), "w") as f:
+                f.write(n)
+            made.append(n)
+        except OSError:
+            pass
+    gc("put", {"src": src, "path": HOME}, dev=img)
+    # A name that differs only in case, which this computer may not allow.
+    upper = path("upper.txt")
+    with open(upper, "w") as f:
+        f.write("A.txt")
+    debugfs(img, [f"write {upper} /{HOME}/names-src/A.txt",
+                  f"write {upper} /{HOME}/names-src/.x.gizlet-part"], write=True)
+    eq(sorted(e["name"] for e in gc("ls", {"path": HOME + "/names-src"}, dev=img)["entries"]),
+       sorted(made + ["A.txt"]), "ls hides .gizlet-part")
+    win = path("names-win")
+    shutil.rmtree(win, ignore_errors=True)
+    r = gc("get", {"path": HOME + "/names-src", "dest": win, "names": "windows"}, dev=img)
+    eq(r["files"], len(made) + 1)
+    got = {n: open(os.path.join(win, n)).read() for n in os.listdir(win)}
+    expect = {"12_30 录音.mp3": "12:30 录音.mp3", "q______.txt": 'q?"<>|*.txt',
+              "CON_.txt": "CON.txt", "trail_": "trail.", "back_slash": "back\\slash",
+              "A.txt": "A.txt", "a (3).txt": "a.txt", "a (2).txt": "a (2).txt"}
+    expect = {k: v for k, v in expect.items() if v in made or v == "A.txt"}
+    if not (os.path.exists(os.path.join(win, "A.txt")) and os.path.exists(os.path.join(win, "a.txt"))):
+        # A case-insensitive computer: compare without case.
+        eq({k.lower(): v for k, v in got.items()}, {k.lower(): v for k, v in expect.items()})
+    else:
+        eq(got, expect)
+    mac = path("names-mac")
+    shutil.rmtree(mac, ignore_errors=True)
+    r = gc("get", {"path": HOME + "/names-src", "dest": mac, "names": "macos"}, dev=img)
+    got = {n: open(os.path.join(mac, n)).read() for n in os.listdir(mac)}
+    check(got.get("A.txt") == "A.txt" and got.get("a (3).txt") == "a.txt",
+          f"case collision in macos mode: {sorted(got)}")
+    check("12:30 录音.mp3" not in made or got.get("12:30 录音.mp3") == "12:30 录音.mp3",
+          "macos keeps :")
+
+
+@test
+def test_path_rules():
+    img = base_fs()
+    debugfs(img, [f"symlink /{HOME}/evil /device", f"mkdir /{HOME}/real",
+                  f"symlink /profiles/{PROFILE}/link /profiles/{PROFILE}/home"], write=True)
+    src = path("escape.txt")
+    with open(src, "w") as f:
+        f.write("x")
+    before = tree_snapshot(img, "device")
+    bad = ["", "/" + HOME, "device", "device/inbox", "profiles", f"profiles/{PROFILE}",
+           f"profiles/{PROFILE}/apps", f"profiles/{PROFILE}/home/../apps",
+           f"profiles/{PROFILE}/home/./real", f"profiles/{PROFILE}//home",
+           f"profiles/{PROFILE}/home/", "profiles/../device/home", f"{HOME}/evil",
+           f"{HOME}/evil/inbox", f"profiles/{PROFILE}/link", f"profiles/{PROFILE}/link/real",
+           "profiles/./home", "profiles/.new-x/home", "x/" + PROFILE + "/home"]
+    for p in bad:
+        gc("ls", {"path": p}, dev=img, ok="forbidden")
+        gc("put", {"src": src, "path": p}, dev=img, ok="forbidden")
+        gc("get", {"path": p, "dest": path("escape-out")}, dev=img, ok="forbidden")
+        if p not in (f"{HOME}/evil",):
+            gc("rm", {"path": p}, dev=img, ok="forbidden")
+    gc("rm", {"path": HOME}, dev=img, ok="forbidden")
+    gc("ls", {"path": "profiles/ffffffffffffffff/home"}, dev=img, ok="not_found")
+    check(not os.path.exists(path("escape-out")), "nothing copied out")
+    # Removing the link itself is fine; what it points to stays.
+    gc("rm", {"path": f"{HOME}/evil"}, dev=img)
+    eq(tree_snapshot(img, "device"), before, "device/ unchanged")
+    fsck(img)
+
+
+@test
+def test_deep_tree():
+    img = base_fs()
+    src = fresh_dir("deep")
+    rel = "/".join(f"d{i:02d}" for i in range(60))
+    make_host_tree(src, {rel + "/leaf.txt": b"deep", "d00/top.txt": b"top"})
+    many = os.path.join(src, "d00", "many")
+    os.makedirs(many)
+    for i in range(600):
+        with open(os.path.join(many, f"file-{i:04d}.txt"), "w") as f:
+            f.write(str(i))
+    r = gc("put", {"src": os.path.join(src, "d00"), "path": HOME}, dev=img)
+    eq(r["files"], 602)
+    fsck(img)
+    eq(cat(img, f"/{HOME}/{rel}/leaf.txt"), b"deep")
+    eq(len(gc("ls", {"path": HOME + "/d00/many"}, dev=img)["entries"]), 600)
+    out = path("deep-out")
+    shutil.rmtree(out, ignore_errors=True)
+    eq(gc("get", {"path": HOME + "/d00", "dest": out}, dev=img)["files"], 602)
+    eq(open(os.path.join(out, rel[4:], "leaf.txt"), "rb").read(), b"deep")
+    gc("rm", {"path": HOME + "/d00"}, dev=img)
+    fsck(img)
+    eq(dumpe2fs_h(img)["Free inodes"], dumpe2fs_h(path("cache-base.img"))["Free inodes"])
+
+
+@test
+def test_large_file():
+    size = int(os.environ.get("GC_TEST_LARGE_MB", "4200")) * MiB
+    img = path("large.img")
+    if os.path.exists(img):
+        os.remove(img)
+    mkfs(img, size + 2 * GiB)
+    big = path("large.bin")
+    sha = write_random(big, size, 7)
+    r = gc("put", {"src": big, "path": HOME}, dev=img)
+    eq(r["bytes"], size)
+    os.remove(big)
+    fsck(img)
+    if size > 2 * GiB:
+        check("large_file" in dumpe2fs_h(img)["Filesystem features"], "large_file feature")
+    out = path("large.out")
+    if os.path.exists(out):
+        os.remove(out)
+    s = Serve(img)
+    r, progress = s.request("get", path=HOME + "/large.bin", dest=out)
+    eq(s.finish(), 0)
+    eq(r["bytes"], size)
+    check(len(progress) >= 1 and progress[-1]["total"] == size, "get progress")
+    eq(sha256_file(out), sha, "large file round trip")
+    os.remove(out)
+    gc("rm", {"path": HOME + "/large.bin"}, dev=img)
+    fsck(img)
+    os.remove(img)
+    return f"{size // MiB} MiB"
+
+
+# ---------------------------------------------------------------- states
+
+@test
+def test_interrupted_flag():
+    img = base_fs()
+    patch_sb(img, 0, lambda sb: struct.pack_into("<H", sb, 0x3A, 0))
+    r = gc("open", dev=img)
+    eq((r["state"], r["writable"]), ("interrupted", False))
+    gc("info", dev=img)
+    gc("ls", {"path": HOME}, dev=img)
+    src = path("i.txt")
+    with open(src, "w") as f:
+        f.write("x")
+    gc("put", {"src": src, "path": HOME}, dev=img, ok="interrupted")
+    gc("stage", {"plan": None}, dev=img, ok="interrupted")
+    eq(sb_state(img), 0, "interrupted card left alone")
+    rc, out = fsck_preen(img)
+    check(rc in (0, 1), out)
+    eq(gc("open", dev=img)["state"], "clean")
+    # Errors recorded in the superblock.
+    patch_sb(img, 0, lambda sb: struct.pack_into("<H", sb, 0x3A, VALID_FS | ERROR_FS))
+    r = gc("open", dev=img)
+    eq((r["state"], r["writable"]), ("errors", False))
+    gc("put", {"src": src, "path": HOME}, dev=img, ok="fs_errors")
+
+
+@test
+def test_check_finds_corruption():
+    img = base_fs()
+    out = run([tool("dumpe2fs"), img]).stdout.decode()
+    import re
+    blk = int(re.search(r"Block bitmap at (\d+)", out).group(1))
+    with open(img, "r+b") as f:
+        f.seek(blk * 4096 + 2000)
+        b = f.read(1)
+        f.seek(blk * 4096 + 2000)
+        f.write(bytes([b[0] ^ 0xFF]))
+    r = gc("check", dev=img)
+    eq(r["ok"], False)
+    check(r["problems"], "problems")
+    src = path("c.txt")
+    with open(src, "w") as f:
+        f.write("x")
+    s = Serve(img)
+    s.request("put", ok="fs_errors", src=src, path=HOME)
+    r, _ = s.request("open")
+    eq((r["state"], r["writable"]), ("errors", False))
+    s.request("close")
+    eq(s.finish(), 0)
+
+
+@test
+def test_killed_write():
+    img = base_fs()
+    big = path("killed.bin")
+    write_random(big, 120 * MiB, 8)
+    s = Serve(img)
+    s.send_raw(json.dumps({"id": 1, "op": "put", "src": big, "path": HOME}))
+    while True:
+        ev = s.read()
+        check("progress" in ev, f"put finished before it was killed: {ev}")
+        if ev["progress"]["done"] > 20 * MiB:
+            break
+    s.kill()
+    r = gc("open", dev=img)
+    eq((r["state"], r["writable"]), ("interrupted", False))
+    eq(gc("ls", {"path": HOME}, dev=img)["entries"], [], "no half file shown")
+    rc, out = fsck_preen(img)
+    check(rc in (0, 1), f"e2fsck -p: {rc} {out}")
+    fsck(img)
+    eq(gc("open", dev=img)["state"], "clean")
+    check(any(n.endswith(".gizlet-part") for n in ls_tree(img, HOME)), "the part file is there")
+    small = path("small.txt")
+    with open(small, "w") as f:
+        f.write("small")
+    gc("put", {"src": small, "path": HOME}, dev=img)
+    eq(sorted(ls_tree(img, HOME)), ["small.txt"], "the part file is gone")
+    fsck(img)
+
+
+@test
+def test_stop_signal():
+    img = base_fs()
+    big = path("stopped.bin")
+    write_random(big, 120 * MiB, 9)
+    s = Serve(img)
+    s.send_raw(json.dumps({"id": 1, "op": "put", "src": big, "path": HOME}))
+    while True:
+        ev = s.read()
+        if ev["progress"]["done"] > 10 * MiB:
+            break
+    s.p.send_signal(signal.SIGTERM)
+    while True:
+        ev = s.read()
+        if "progress" not in ev:
+            break
+    eq((ev["ok"], ev["error"]["code"]), (False, "interrupted"))
+    eq(s.p.wait(30), 0)
+    eq(sb_state(img) & VALID_FS, VALID_FS, "stopping restores the valid flag")
+    eq(sorted(ls_tree(img, HOME)), [], "the partial file is removed")
+    fsck(img)
+
+
+@test
+def test_journal_replay():
+    img = base_fs()
+    d = fresh_dir("journal")
+    a, b = os.path.join(d, "a.bin"), os.path.join(d, "b.bin")
+    with open(a, "wb") as f:
+        f.write(b"A" * 8192)
+    with open(b, "wb") as f:
+        f.write(b"B" * 8192)
+    gc("put", {"src": a, "path": HOME}, dev=img)
+    out = debugfs(img, [f"bmap /{HOME}/a.bin 0", f"bmap /{HOME}/a.bin 1"])
+    blocks = [l.strip() for l in out.splitlines() if l.strip().isdigit()]
+    eq(len(blocks), 2)
+    # Two transactions: block 0 of a.bin becomes B; block 1 is written and
+    # then revoked, so it must keep A.
+    debugfs(img, ["jo -c", f"jw -b {blocks[0]},{blocks[1]} {b}", "jc",
+                  "jo", f"jw -r {blocks[1]}", "jc"], write=True)
+    check("needs_recovery" in dumpe2fs_h(img)["Filesystem features"], "needs recovery")
+    replayed_by_e2fsck = path("journal-e2fsck.img")
+    shutil.copyfile(img, replayed_by_e2fsck)
+    fsck(replayed_by_e2fsck, fix=True)
+    r = gc("open", dev=img)
+    eq((r["state"], r["writable"]), ("recovered", True))
+    check("needs_recovery" not in dumpe2fs_h(img)["Filesystem features"], "recovered")
+    fsck(img)
+    content = cat(img, f"/{HOME}/a.bin")
+    eq(content, b"B" * 4096 + b"A" * 4096)
+    eq(content, cat(replayed_by_e2fsck, f"/{HOME}/a.bin"), "same as e2fsck's replay")
+    # A read-only card cannot be replayed.
+    debugfs(img, ["jo -c", f"jw -b {blocks[1]} {b}", "jc"], write=True)
+    os.chmod(img, 0o444)
+    try:
+        if os.geteuid() != 0:
+            gc("open", dev=img, ok="forbidden")
+    finally:
+        os.chmod(img, 0o644)
+
+
+@test
+def test_journal_replay_mounted():
+    """A card the kernel had mounted when the power went (Linux, root)."""
+    if os.environ.get("GC_TEST_MOUNT") != "1":
+        return "skipped (GC_TEST_MOUNT=1 on Linux with sudo)"
+    img = base_fs()
+    mnt = fresh_dir("mnt")
+    snap = path("mounted-snapshot.img")
+    run(["sudo", "mount", "-o", "loop", img, mnt])
+    try:
+        home = os.path.join(mnt, HOME)
+        run(["sudo", "mkdir", "-p", f"{home}/Photos/2026"])
+        for i in range(50):
+            run(["sudo", "sh", "-c", f"head -c {1000 + i * 3000} /dev/urandom > {home}/Photos/2026/p{i}.jpg"])
+        run(["sudo", "rm", f"{home}/Photos/2026/p7.jpg"])
+        run(["sudo", "mkdir", f"{mnt}/device/inbox"])
+        run(["sudo", "sh", "-c", f"echo '{{}}' > {mnt}/device/inbox/results.json"])
+        run(["sync"])
+        hashes = {}
+        for i in range(50):
+            if i != 7:
+                hashes[f"p{i}.jpg"] = run(["sudo", "sha256sum", f"{home}/Photos/2026/p{i}.jpg"]
+                                          ).stdout.decode().split()[0]
+        run(["sudo", "cp", "--sparse=always", img, snap])
+        run(["sudo", "chown", str(os.getuid()), snap])
+    finally:
+        run(["sudo", "umount", mnt])
+    check("needs_recovery" in dumpe2fs_h(snap)["Filesystem features"], "snapshot needs recovery")
+    by_e2fsck = path("mounted-e2fsck.img")
+    shutil.copyfile(snap, by_e2fsck)
+    fsck(by_e2fsck, fix=True)
+    eq(gc("open", dev=snap)["state"], "recovered")
+    fsck(snap)
+    eq(gc("check", dev=snap)["ok"], True)
+    names = sorted(e["name"] for e in gc("ls", {"path": HOME + "/Photos/2026"}, dev=snap)["entries"])
+    eq(names, sorted(hashes))
+    import hashlib
+    for name, h in hashes.items():
+        eq(hashlib.sha256(cat(snap, f"/{HOME}/Photos/2026/{name}")).hexdigest(), h, name)
+    eq(ls_tree(snap, "profiles"), ls_tree(by_e2fsck, "profiles"), "same tree as e2fsck's replay")
+    eq(gc("info", dev=snap)["results"], {})
+    # And it takes writes afterwards.
+    src = path("after.txt")
+    with open(src, "w") as f:
+        f.write("after")
+    gc("put", {"src": src, "path": HOME}, dev=snap)
+    fsck(snap)
+
+
+# ---------------------------------------------------------------- crashes
+
+def crash_fixture(d):
+    """A small card with a staged plan and some files in the home folder,
+    and the requests of a session that changes all of it."""
+    img = path("crash-base.img")
+    mkfs(img, 48 * MiB)
+    keep = package(d, "keep-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 20000, 21)
+    old = package(d, "change-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 30000, 22)
+    gone = package(d, "gone-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 10000, 23)
+    olddir = {"name": "system-v0.5.0", "src": system_dir(d, "v0.5.0")}
+    old_plan = plan_for([keep, old, gone], [olddir])
+    gc("stage", {"plan": old_plan, "files": [keep, old, gone], "dirs": [olddir]}, dev=img)
+    src = fresh_dir("crash-src")
+    make_host_tree(src, {"Old/a.txt": b"a" * 5000, "Old/sub/b.txt": b"b" * 9000,
+                         "Same.txt": b"first"})
+    gc("put", {"src": os.path.join(src, "Old"), "path": HOME}, dev=img)
+    gc("put", {"src": os.path.join(src, "Same.txt"), "path": HOME}, dev=img)
+    fsck(img)
+    new_d = os.path.join(d, "new")
+    os.makedirs(new_d, exist_ok=True)
+    changed = package(new_d, old["name"], 30000, 24)
+    added = package(new_d, "added-2.0.0-aarch64-unknown-linux-gnu-lite.gzl", 15000, 25)
+    newdir = {"name": "system-v0.5.0", "src": system_dir(new_d, "v0.5.0")}
+    new_plan = plan_for([keep, changed, added], [newdir])
+    new_plan["id"] = "20261207T120000Z-beef"
+    make_host_tree(src, {"New/x.txt": b"x" * 7000, "New/deep/y.txt": b"y" * 100,
+                         "Same.txt": b"second"})
+    kept = {k: keep[k] for k in ("name", "size", "sha256")}  # no src: already in the inbox
+    requests = [
+        {"op": "stage", "plan": new_plan, "files": [kept, changed, added], "dirs": [newdir]},
+        {"op": "put", "src": os.path.join(src, "New"), "path": HOME},
+        {"op": "put", "src": os.path.join(src, "Same.txt"), "path": HOME},
+        {"op": "rm", "path": HOME + "/Old"},
+        {"op": "close"},
+    ]
+    return img, old_plan, new_plan, [keep, changed, added], requests
+
+
+def run_session(img, requests, crash_after=None):
+    env = dict(os.environ)
+    if crash_after is not None:
+        env["GIZLET_CARD_TEST_CRASH_AFTER"] = str(crash_after)
+    text = "".join(json.dumps(dict(r, id=i)) + "\n" for i, r in enumerate(requests))
+    p = subprocess.run([BIN, "--device", img, "serve"], input=text.encode(),
+                       capture_output=True, env=env)
+    events = [json.loads(l) for l in p.stdout.decode().splitlines()]
+    return p.returncode, [e for e in events if "progress" not in e]
+
+
+@test
+def test_crash_anywhere():
+    """The card pulled before any write of a session: e2fsck -p (what the
+    handheld runs) repairs it without asking, and plan.json is the old plan,
+    the new plan with all its files, or absent."""
+    import hashlib
+    d = fresh_dir("crash")
+    base, old_plan, new_plan, new_files, requests = crash_fixture(d)
+    shutil.copyfile(base, path("crash-count.img"))
+    rc, events = run_session(path("crash-count.img"), requests, crash_after=10 ** 9)
+    eq(rc, 0, f"uncut session: {events}")
+    check(all(e["ok"] for e in events), events)
+    fsck(path("crash-count.img"))
+    step = int(os.environ.get("GC_TEST_CRASH_STEP", "1"))
+    img = path("crash.img")
+    n, seen = 0, {"old": 0, "new": 0, "none": 0}
+    while True:
+        shutil.copyfile(base, img)
+        rc, events = run_session(img, requests, crash_after=n)
+        if rc == 0:
+            break
+        eq(rc, 99, f"crash exit at write {n}: {events}")
+        if sb_state(img) & VALID_FS == 0:
+            prc, out = fsck_preen(img)
+            check(prc in (0, 1), f"e2fsck -p after write {n} returned {prc}:\n{out}")
+        try:
+            fsck(img)
+        except Failure as e:
+            raise Failure(f"after write {n} (and e2fsck -p): {e}")
+        inbox = ls_tree(img, "device/inbox")
+        if "plan.json" in inbox:
+            plan = json.loads(cat(img, "/device/inbox/plan.json"))
+            if plan == new_plan:
+                seen["new"] += 1
+                for f in new_files:
+                    eq(hashlib.sha256(cat(img, f"/device/inbox/{f['name']}")).hexdigest(),
+                       f["sha256"], f"{f['name']} with the new plan after write {n}")
+            else:
+                eq(plan, old_plan, f"plan.json after write {n}")
+                seen["old"] += 1
+        else:
+            seen["none"] += 1
+        names = [e["name"] for e in gc("ls", {"path": HOME}, dev=img)["entries"]]
+        check(not any(x.endswith(".gizlet-part") for x in names), names)
+        n += step
+    check(events[-1]["ok"] and events[-1]["result"]["check"]["ok"], events[-1])
+    return f"{n} writes, cut before each" + (f" {step}th" if step > 1 else "") + \
+        f"; plan old/new/absent: {seen['old']}/{seen['new']}/{seen['none']}"
+
+
+@test
+def test_fd():
+    """--fd: an inherited descriptor, as macOS authopen hands it over."""
+    if os.name == "nt":
+        return "skipped on Windows"
+    disk = path("fd-disk.img")
+    make_disk(disk, base_fs(), 700 * MiB)
+    off = P3_START * 512
+    src = path("fd.txt")
+    with open(src, "w") as f:
+        f.write("via fd")
+    fd = os.open(disk, os.O_RDWR)
+    try:
+        for op, args in (("open", None), ("put", {"src": src, "path": HOME}), ("close", None)):
+            cmd = [BIN, "--fd", str(fd), "--offset", str(off), op] + \
+                ([json.dumps(args)] if args else [])
+            p = subprocess.run(cmd, pass_fds=(fd,), capture_output=True)
+            r = json.loads(p.stdout)
+            check(r["ok"], r)
+            if op == "open":
+                eq((r["result"]["state"], r["result"]["writable"]), ("clean", True))
+    finally:
+        os.close(fd)
+    fsck(disk, off)
+    eq(cat(disk, f"/{HOME}/fd.txt", off), b"via fd")
+    fd = os.open(disk, os.O_RDONLY)
+    try:
+        p = subprocess.run([BIN, "--fd", str(fd), "--offset", str(off), "open"],
+                           pass_fds=(fd,), capture_output=True)
+        r = json.loads(p.stdout)["result"]
+        eq((r["state"], r["writable"]), ("clean", False))
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------- serve
+
+@test
+def test_serve_protocol():
+    img = base_fs()
+    s = Serve(img)
+    r, _ = s.request("open")
+    eq(r["state"], "clean")
+    r, _ = s.request("open")
+    eq(r["state"], "clean", "open is idempotent")
+    s.send_raw(json.dumps({"id": "str-id", "op": "info"}))
+    ev = s.read()
+    eq((ev["id"], ev["ok"]), ("str-id", True))
+    s.send_raw("{not json")
+    ev = s.read()
+    eq((ev["id"], ev["ok"], ev["error"]["code"]), (None, False, "invalid"))
+    s.send_raw("")
+    s.send_raw(json.dumps({"id": 7}))
+    ev = s.read()
+    eq((ev["id"], ev["error"]["code"]), (7, "invalid"))
+    s.request("frobnicate", ok="unsupported")
+    s.request("grow", ok="unsupported")
+    src = path("serve.txt")
+    with open(src, "w") as f:
+        f.write("serve")
+    s.request("put", src=src, path=HOME)
+    eq(sb_state(img) & VALID_FS, 0, "valid flag cleared while writing")
+    eq(s.finish(), 0, "end of input closes")
+    eq(sb_state(img) & VALID_FS, VALID_FS, "end of input restores the valid flag")
+    fsck(img)
+    # One-shot commands close after themselves.
+    gc("rm", {"path": HOME + "/serve.txt"}, dev=img)
+    eq(sb_state(img) & VALID_FS, VALID_FS)
+    eq(gc("close", dev=img), {"check": {"ok": True, "problems": []}})
+    p = run([BIN, "--device", img, "ls", "not json"], check_rc=False)
+    eq(p.returncode, 1)
+    eq(json.loads(p.stdout)["error"]["code"], "invalid")
+    eq(run([BIN, "--version"]).stdout.decode().strip(), "gizlet-card 0.1.0")
+
+
+# ---------------------------------------------------------------- grow
+
+def grow_disk(name, disk_bytes, fs_source=None):
+    disk = path(name)
+    if os.path.exists(disk):
+        os.remove(disk)
+    if fs_source is None and IMAGE:
+        with open(disk, "wb") as out, open(IMAGE, "rb") as src:
+            shutil.copyfileobj(src, out, 4 * MiB)
+            out.truncate(disk_bytes)
+    else:
+        make_disk(disk, fs_source or path("cache-image128.img"), disk_bytes)
+    return disk
+
+
+def fs_numbers(img, offset):
+    h = dumpe2fs_h(img, offset)
+    return {k: int(h[k]) for k in ("Block count", "Inode count", "Free blocks", "Free inodes")}
+
+
+@test
+def test_grow():
+    if not IMAGE:
+        cached = path("cache-image128.img")
+        if not os.path.exists(cached):
+            mkfs(cached, 128 * MiB)
+    off = P3_START * 512
+    results = []
+    for gib in (2, 32):
+        size = gib * GiB
+        disk = grow_disk(f"grow-{gib}.img", size)
+        before = tree_snapshot(disk, "device", off)
+        r = gc("grow", dev=disk)
+        part = (size // 512) // 2048 * 2048 - P3_START
+        eq((r["grown"], r["sectors"]), (True, part))
+        eq(struct.unpack_from("<I", open(disk, "rb").read(512), 446 + 32 + 12)[0], part)
+        fsck(disk, off)
+        nums = fs_numbers(disk, off)
+        eq(nums["Block count"], r["blocks"])
+        check(r["blocks"] * 4096 <= part * 512 < r["blocks"] * 4096 + 2 * 32768 * 4096, "fills it")
+        eq(tree_snapshot(disk, "device", off), before, "contents unchanged")
+        # resize2fs on the same partition gives the same filesystem size.
+        ref = path(f"grow-{gib}-resize2fs.img")
+        with open(ref, "wb") as out:
+            out.truncate(part * 512)
+        src = IMAGE or path("cache-image128.img")
+        with open(src, "rb") as f, open(ref, "r+b") as out:
+            f.seek(off if IMAGE else 0)
+            out.write(f.read(128 * MiB))
+        run([tool("resize2fs"), "-f", ref])
+        fsck(ref)
+        eq(fs_numbers(ref, 0), nums, f"same as resize2fs at {gib} GiB")
+        os.remove(ref)
+        # Growing again does nothing; the grown filesystem takes writes.
+        eq(gc("grow", dev=disk)["grown"], False)
+        src_file = path("grown.bin")
+        write_random(src_file, 50 * MiB, 10)
+        r2 = gc("open", dev=disk, offset=off)
+        check(r2["free_bytes"] > part * 512 * 0.85, f"space after grow: {r2['free_bytes']}")
+        if not list(gc("info", dev=disk, offset=off)["profiles"]):
+            ini = path("profile.ini")
+            debugfs(disk, [f"mkdir /profiles/{PROFILE}", f"mkdir /profiles/{PROFILE}/home",
+                           f"write {ini} /profiles/{PROFILE}/profile.ini"], off, write=True)
+        gc("put", {"src": src_file, "path": HOME}, dev=disk, offset=off)
+        fsck(disk, off)
+        results.append(f"{gib} GiB: {r['blocks']} blocks")
+        os.remove(disk)
+    # Not the last partition, no room, read-only, --offset.
+    disk = grow_disk("grow-nolast.img", 2 * GiB)
+    with open(disk, "r+b") as f:
+        raw = bytearray(f.read(512))
+        struct.pack_into("<B", raw, 446 + 48 + 4, 0x83)
+        struct.pack_into("<II", raw, 446 + 48 + 8, (2 * GiB // 512) - 4096, 2048)
+        f.seek(0)
+        f.write(raw)
+    eq(gc("grow", dev=disk)["grown"], False)
+    disk = grow_disk("grow-full.img", P3_START * 512 + 128 * MiB + 512 * 1024)
+    eq(gc("grow", dev=disk)["grown"], False)
+    gc("grow", dev=disk, offset=P3_START * 512, ok="invalid")
+    return "; ".join(results)
+
+
+@test
+def test_real_image():
+    if not IMAGE:
+        return "skipped (no GC_IMAGE)"
+    disk = path("real.img")
+    shutil.copyfile(IMAGE, disk)
+    off = struct.unpack_from("<I", open(disk, "rb").read(512), 446 + 32 + 8)[0] * 512
+    runtime = tree_snapshot(disk, "device", off)
+    r = gc("open", dev=disk, offset=off)
+    eq((r["state"], r["writable"], r["uuid"]), ("clean", True, UUID))
+    eq(gc("check", dev=disk, offset=off), {"ok": True, "problems": []})
+    info = gc("info", dev=disk, offset=off)
+    eq(info["packages"], [])
+    ini = path("profile.ini")
+    with open(ini, "w") as f:
+        f.write("name = Xiao Ming\ncreated = 1700000000\n")
+    debugfs(disk, [f"mkdir /profiles/{PROFILE}", f"mkdir /profiles/{PROFILE}/home",
+                   f"write {ini} /profiles/{PROFILE}/profile.ini"], off, write=True)
+    d = fresh_dir("real")
+    files = [package(d, "io.gizlet.hello-0.1.0-aarch64-unknown-linux-gnu-lite.gzl", 1 * MiB, 11)]
+    sysdir = system_dir(d)
+    dirs = [{"name": "system-v0.5.1", "src": sysdir}]
+    s = Serve(disk, off)
+    s.request("stage", plan=plan_for(files, dirs), files=files, dirs=dirs)
+    src = fresh_dir("real-put")
+    make_host_tree(src, {"Saves/slot1.sav": os.urandom(70000), "Saves/notes.txt": b"n"})
+    s.request("put", src=os.path.join(src, "Saves"), path=HOME)
+    s.request("rm", path=HOME + "/Saves/notes.txt")
+    out = path("real-out")
+    shutil.rmtree(out, ignore_errors=True)
+    s.request("get", path=HOME + "/Saves", dest=out)
+    eq(os.listdir(out), ["slot1.sav"])
+    r, _ = s.request("close")
+    eq(r["check"]["ok"], True)
+    eq(s.finish(), 0)
+    fsck(disk, off)
+    after = tree_snapshot(disk, "device", off)
+    eq({k: v for k, v in after.items() if not k.startswith("inbox")}, runtime,
+       "only device/inbox changed")
+    eq(gc("info", dev=disk, offset=off)["plan"], plan_for(files, dirs))
+    # The boot and system partitions are untouched.
+    with open(IMAGE, "rb") as a, open(disk, "rb") as b:
+        eq(a.read(off) == b.read(off), True, "partitions 1 and 2 unchanged")
+    os.remove(disk)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
