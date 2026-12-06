@@ -45,8 +45,8 @@ done
 "${E2FS_SBIN:+$E2FS_SBIN/}e2fsck" -V 2>&1 | head -1
 
 work=${GC_WORK:-$root/build/test-work}
-rm -rf "$work"
 mkdir -p "$work"
+find "$work" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 
 image=${GC_IMAGE:-}
 if [ "$image" = download ]; then
