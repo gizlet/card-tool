@@ -14,6 +14,12 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "ext2fs/ext3_extents.h"
 
 #define FS (card.fs)
@@ -131,19 +137,38 @@ static __u32 epoch_bits(long long sec)
 	return (__u32) (((sec - (long long) (int32_t) sec) >> 32) & EXT4_EPOCH_MASK);
 }
 
-/* The kernel's encoding: low 32 bits, plus two epoch bits in *_extra. */
-static void set_times(struct ext2_inode_large *inode, long long atime,
-		      long long mtime, long long ctime)
+/* The kernel's encoding: low 32 bits, two epoch bits and the nanoseconds
+ * in *_extra. */
+static __u32 extra_ns(long long sec, long nsec)
 {
-	inode->i_atime = (__u32) atime;
-	inode->i_mtime = (__u32) mtime;
-	inode->i_ctime = (__u32) ctime;
+	return epoch_bits(sec) | ((__u32) nsec << EXT4_EPOCH_BITS);
+}
+
+/* Access and change times now, to the nanosecond; the modification time
+ * given (seconds), or now. */
+static void set_times_now(struct ext2_inode_large *inode, long long mtime)
+{
+	long long s;
+	long ns;
+
+	gc_now(&s, &ns);
+	inode->i_atime = (__u32) s;
+	inode->i_ctime = (__u32) s;
+	inode->i_mtime = (__u32) (mtime ? mtime : s);
 	if (has_extra(inode, EXTRA_END(i_atime_extra)))
-		inode->i_atime_extra = epoch_bits(atime);
-	if (has_extra(inode, EXTRA_END(i_mtime_extra)))
-		inode->i_mtime_extra = epoch_bits(mtime);
+		inode->i_atime_extra = extra_ns(s, ns);
 	if (has_extra(inode, EXTRA_END(i_ctime_extra)))
-		inode->i_ctime_extra = epoch_bits(ctime);
+		inode->i_ctime_extra = extra_ns(s, ns);
+	if (has_extra(inode, EXTRA_END(i_mtime_extra)))
+		inode->i_mtime_extra = mtime ? epoch_bits(mtime) : extra_ns(s, ns);
+}
+
+/* The modification time as the kernel reports it: seconds and nanoseconds. */
+void fsx_inode_mtime_ns(const struct ext2_inode_large *inode, long long *sec, long *nsec)
+{
+	*sec = fsx_inode_mtime(inode);
+	*nsec = has_extra(inode, EXTRA_END(i_mtime_extra)) ?
+		(long) ((inode->i_mtime_extra & EXT4_NSEC_MASK) >> EXT4_EPOCH_BITS) : 0;
 }
 
 long long fsx_inode_mtime(const struct ext2_inode_large *inode)
@@ -164,8 +189,10 @@ static int write_new_inode(ext2_ino_t ino, struct ext2_inode_large *inode)
 	int size = EXT2_INODE_SIZE(FS->super);
 	unsigned char *buf;
 	errcode_t err;
-	long long now = (long long) time(NULL);
+	long long now;
+	long ns;
 
+	gc_now(&now, &ns);
 	if (size <= EXT2_GOOD_OLD_INODE_SIZE) {
 		err = ext2fs_write_inode_full(FS, ino, (struct ext2_inode *) inode,
 					      EXT2_GOOD_OLD_INODE_SIZE);
@@ -177,7 +204,7 @@ static int write_new_inode(ext2_ino_t ino, struct ext2_inode_large *inode)
 	if (has_extra(inode, EXTRA_END(i_crtime))) {
 		inode->i_crtime = (__u32) now;
 		if (has_extra(inode, EXTRA_END(i_crtime_extra)))
-			inode->i_crtime_extra = epoch_bits(now);
+			inode->i_crtime_extra = extra_ns(now, ns);
 	}
 	buf = calloc(1, size);
 	if (!buf)
@@ -503,8 +530,15 @@ cJSON *fsx_read_json(ext2_ino_t dir, const char *name, int *present)
 int fsx_mkdir(ext2_ino_t parent, const char *name, int mode, long long mtime,
 	      ext2_ino_t *ret)
 {
+	return fsx_mkdir_at(parent, name, mode, mtime, ret, 0);
+}
+
+/* fsx_mkdir, its entry in the parent's block `prefer` when it has room. */
+int fsx_mkdir_at(ext2_ino_t parent, const char *name, int mode, long long mtime,
+		 ext2_ino_t *ret, blk64_t prefer)
+{
 	struct ext2_inode_large inode, slot, pinode;
-	long long now = (long long) time(NULL);
+	long long now = 0;
 	ext2_ino_t ino, existing;
 	blk64_t blk = 0;
 	char *block = NULL;
@@ -551,7 +585,7 @@ int fsx_mkdir(ext2_ino_t parent, const char *name, int mode, long long mtime,
 	} else {
 		inode.i_block[0] = (__u32) blk;
 	}
-	set_times(&inode, now, mtime ? mtime : now, now);
+	set_times_now(&inode, mtime);
 	inode.i_links_count = 0;
 	ext2fs_set_dtime(FS, (struct ext2_inode *) &inode);
 	if (write_new_inode(ino, &inode))
@@ -560,12 +594,12 @@ int fsx_mkdir(ext2_ino_t parent, const char *name, int mode, long long mtime,
 	if (!err)
 		err = ext2fs_write_dir_block4(FS, blk, block, 0, ino);
 	ext2fs_free_mem(&block);
-	if (!err)
-		err = ext2fs_link(FS, parent, name, ino, EXT2_FT_DIR | EXT2FS_LINK_EXPAND);
 	if (err) {
 		gc_fail_ext2(err, "creating directory %s", name);
 		goto undo;
 	}
+	if (fsx_link(parent, name, ino, EXT2_FT_DIR, prefer))
+		goto undo;
 	inode.i_links_count = 2;
 	inode.i_dtime = 0;
 	if (fsx_write_inode(ino, &inode))
@@ -613,6 +647,8 @@ struct create_args {
 	uint64_t *done;
 	uint64_t total;
 	const char *label;
+	blk64_t prefer;			/* the directory block for its entry */
+	ext2_ino_t *out_ino;
 };
 
 static int create_file(struct create_args *a)
@@ -620,7 +656,6 @@ static int create_file(struct create_args *a)
 	struct ext2_inode_large inode;
 	unsigned bs = FS->blocksize;
 	unsigned long long nblocks = (a->size + bs - 1) / bs, written = 0;
-	long long now = (long long) time(NULL);
 	struct run *runs = NULL;
 	size_t count = 0, i;
 	unsigned char *buf = NULL;
@@ -637,7 +672,7 @@ static int create_file(struct create_args *a)
 	inode.i_mode = LINUX_S_IFREG | (a->mode & 07777);
 	inode.i_links_count = 1;
 	inode.i_extra_isize = sizeof(struct ext2_inode_large) - EXT2_GOOD_OLD_INODE_SIZE;
-	set_times(&inode, now, a->mtime ? a->mtime : now, now);
+	set_times_now(&inode, a->mtime);
 	err = ext2fs_inode_size_set(FS, (struct ext2_inode *) &inode, a->size);
 	if (err)
 		return gc_fail_ext2(err, "setting the size of %s", a->name);
@@ -652,14 +687,15 @@ static int create_file(struct create_args *a)
 	if (write_new_inode(ino, &inode))
 		return -1;
 	ext2fs_inode_alloc_stats2(FS, ino, +1, 0);
-	err = ext2fs_link(FS, a->parent, a->name, ino,
-			  EXT2_FT_REG_FILE | EXT2FS_LINK_EXPAND);
-	if (err) {
+	if (fsx_link(a->parent, a->name, ino, EXT2_FT_REG_FILE, a->prefer)) {
+		struct gc_error saved = gc_err;
+
 		inode.i_links_count = 0;
 		ext2fs_set_dtime(FS, (struct ext2_inode *) &inode);
 		ext2fs_write_inode_full(FS, ino, (struct ext2_inode *) &inode, sizeof(inode));
 		ext2fs_inode_alloc_stats2(FS, ino, -1, 0);
-		return gc_fail_ext2(err, "linking %s", a->name);
+		gc_err = saved;
+		return -1;
 	}
 	linked = 1;
 	if (nblocks) {
@@ -730,6 +766,8 @@ static int create_file(struct create_args *a)
 	free(runs);
 	if (a->sha)
 		sha256_final(&sha, a->sha);
+	if (a->out_ino)
+		*a->out_ino = ino;
 	return 0;
 fail:
 	free(buf);
@@ -930,14 +968,19 @@ static int remove_contents(ext2_ino_t dir, int depth)
 	return rc;
 }
 
+/* Modification and change times now (the argument is ignored: gc_now
+ * gives nanoseconds). */
 static void stamp(struct ext2_inode_large *inode, long long now)
 {
+	long ns;
+
+	gc_now(&now, &ns);
 	inode->i_mtime = (__u32) now;
 	inode->i_ctime = (__u32) now;
 	if (has_extra(inode, EXTRA_END(i_mtime_extra)))
-		inode->i_mtime_extra = epoch_bits(now);
+		inode->i_mtime_extra = extra_ns(now, ns);
 	if (has_extra(inode, EXTRA_END(i_ctime_extra)))
-		inode->i_ctime_extra = epoch_bits(now);
+		inode->i_ctime_extra = extra_ns(now, ns);
 }
 
 int fsx_touch(ext2_ino_t dir)
@@ -1011,61 +1054,30 @@ static int mode_ftype(unsigned mode)
 	return EXT2_FT_UNKNOWN;
 }
 
-struct rename_ctx {
-	const char *from, *to;
-	ext2_ino_t ino;
-	int done;
-};
 
-/* Rewrites the name in place when the new one fits the entry. */
-static int rename_cb(struct ext2_dir_entry *dirent, int offset, int blocksize,
-		     char *buf, void *priv)
-{
-	struct rename_ctx *r = priv;
-	int len = ext2fs_dirent_name_len(dirent);
-	size_t to_len = strlen(r->to);
-	unsigned int rec_len;
-
-	(void) offset;
-	(void) buf;
-	if (dirent->inode != r->ino || (size_t) len != strlen(r->from) ||
-	    memcmp(dirent->name, r->from, len))
-		return 0;
-	if (ext2fs_get_rec_len(FS, dirent, &rec_len) ||
-	    rec_len < (unsigned) EXT2_DIR_REC_LEN(to_len) || rec_len > (unsigned) blocksize)
-		return DIRENT_ABORT;
-	memset(dirent->name, 0, len);
-	memcpy(dirent->name, r->to, to_len);
-	ext2fs_dirent_set_name_len(dirent, (int) to_len);
-	r->done = 1;
-	return DIRENT_CHANGED | DIRENT_ABORT;
-}
-
-/* `from` gets the name `to`, which is free. */
+/* `from` gets the name `to`, which is free: in one block write, as a
+ * directory must be renamed; a file whose new name does not fit its block
+ * gets two names for a moment, which e2fsck -p corrects. */
 static int rename_entry(ext2_ino_t dir, const char *from, const char *to,
 			ext2_ino_t ino, int ftype)
 {
-	struct ext2_inode_large d;
-	struct rename_ctx r;
 	errcode_t err;
+	int indexed;
 
-	if (fsx_read_inode(dir, &d))
+	if (dirblk_indexed(dir, &indexed))
 		return -1;
-	/* A linear directory: one block write renames it (the new names
-	 * are shorter than the part names, so they fit). An indexed one
-	 * files entries by name hash and needs a real link. */
-	if (!(d.i_flags & (EXT2_INDEX_FL | EXT4_INLINE_DATA_FL))) {
-		memset(&r, 0, sizeof(r));
-		r.from = from;
-		r.to = to;
-		r.ino = ino;
-		err = ext2fs_dir_iterate(FS, dir, 0, NULL, rename_cb, &r);
-		if (err)
-			return gc_fail_ext2(err, "renaming %s", from);
-		if (r.done)
-			return fsx_touch(dir);
+	if (indexed && ftype == EXT2_FT_DIR) {
+		if (dirblk_unindex(dir))
+			return -1;
+		indexed = 0;
 	}
-	/* Two names for a moment; e2fsck -p fixes a file's link count. */
+	if (!indexed) {
+		if (!dirblk_rename(dir, from, to))
+			return fsx_touch(dir);
+		if (ftype == EXT2_FT_DIR || strcmp(gc_err.code, "unsupported"))
+			return -1;
+		gc_clear_error();
+	}
 	err = ext2fs_link(FS, dir, to, ino, ftype | EXT2FS_LINK_EXPAND);
 	if (err)
 		return gc_fail_ext2(err, "linking %s", to);
@@ -1094,4 +1106,263 @@ int fsx_rename(ext2_ino_t dir, const char *from, const char *to)
 		return gc_fail_ext2(err, "looking up %s", to);
 	}
 	return rename_entry(dir, from, to, ino, mode_ftype(src.i_mode));
+}
+
+/* ---- placing entries, atomic writes ---- */
+
+/* Links `name` in dir, in the block `prefer` when it has room (a linear
+ * directory), else where libext2fs puts it. */
+int fsx_link(ext2_ino_t dir, const char *name, ext2_ino_t ino, int ftype, blk64_t prefer)
+{
+	errcode_t err;
+	int indexed, rc;
+
+	if (prefer) {
+		if (dirblk_indexed(dir, &indexed))
+			return -1;
+		if (!indexed) {
+			rc = dirblk_insert(dir, prefer, name, ino, ftype);
+			if (rc <= 0)
+				return rc;
+		}
+	}
+	err = ext2fs_link(FS, dir, name, ino, ftype | EXT2FS_LINK_EXPAND);
+	return err ? gc_fail_ext2(err, "linking %s", name) : 0;
+}
+
+int fsx_create(ext2_ino_t parent, const char *name, int mode,
+	       unsigned long long size, long long (*read)(void *, void *, size_t),
+	       void *priv, unsigned char sha[32], uint64_t *done, uint64_t total,
+	       const char *label, blk64_t prefer, ext2_ino_t *ino)
+{
+	struct create_args a;
+
+	memset(&a, 0, sizeof(a));
+	a.parent = parent;
+	a.name = name;
+	a.mode = mode;
+	a.size = size;
+	a.read = read;
+	a.priv = priv;
+	a.sha = sha;
+	a.done = done;
+	a.total = total;
+	a.label = label ? label : name;
+	a.prefer = prefer;
+	a.out_ino = ino;
+	return create_file(&a);
+}
+
+int fsx_set_mode(ext2_ino_t ino, int mode)
+{
+	struct ext2_inode_large inode;
+
+	if (fsx_read_inode(ino, &inode))
+		return -1;
+	inode.i_mode = (inode.i_mode & ~07777) | (mode & 07777);
+	stamp(&inode, 0);
+	inode.i_mtime = inode.i_mtime;		/* chmod changes ctime only */
+	return fsx_write_inode(ino, &inode);
+}
+
+/* Rust's Path::with_extension(format!("{n}.tmp")) on a file name. */
+static char *tmp_name(const char *name)
+{
+	const char *dot = strrchr(name, '.');
+	size_t stem = dot && dot != name ? (size_t) (dot - name) : strlen(name);
+	size_t len = stem + 32;
+	char *out = gc_xmalloc(len);
+	unsigned long pid;
+
+#ifdef _WIN32
+	pid = (unsigned long) GetCurrentProcessId();
+#else
+	pid = (unsigned long) getpid();
+#endif
+	snprintf(out, len, "%.*s.%lu.tmp", (int) stem, name, pid);
+	return out;
+}
+
+/*
+ * The launcher's write_atomic: the bytes into `<stem>.<pid>.tmp`, then that
+ * renamed over `name`. The temporary file is put in the block that holds
+ * `name`, so the replacement is one block write that exchanges the two
+ * entries' inodes; the temporary name, holding the old file, then goes.
+ */
+int fsx_write_atomic(ext2_ino_t dir, const char *name, const void *data, size_t len)
+{
+	struct mem_source m = { data, len, 0 };
+	struct ext2_inode_large inode;
+	char *tmp = tmp_name(name);
+	ext2_ino_t old, ino;
+	blk64_t blk = 0;
+	unsigned room;
+	int indexed, have_old, rc = -1;
+
+	if (dirblk_indexed(dir, &indexed) || (indexed && dirblk_unindex(dir)))
+		goto out;
+	if (!ext2fs_lookup(FS, dir, tmp, strlen(tmp), NULL, &old) && fsx_remove(dir, tmp))
+		goto out;
+	have_old = !ext2fs_lookup(FS, dir, name, strlen(name), NULL, &old);
+	if (have_old) {
+		if (fsx_read_inode(old, &inode))
+			goto out;
+		if (LINUX_S_ISDIR(inode.i_mode)) {
+			gc_fail("invalid", "%s is a directory", name);
+			goto out;
+		}
+		if (dirblk_find(dir, name, &blk, &room))
+			goto out;
+		if (room < dirblk_need(strlen(tmp)))
+			blk = 0;
+	}
+	if (fsx_create(dir, tmp, 0600, len, mem_source, &m, NULL, NULL, 0, name, blk, &ino))
+		goto out;
+	if (!have_old) {
+		rc = dirblk_rename(dir, tmp, name) || fsx_touch(dir) ? -1 : 0;
+		goto out;
+	}
+	rc = dirblk_swap(dir, tmp, name);
+	if (rc == 1) {
+		/* Not in one block: no replacement e2fsck -p would finish.
+		 * The temporary file goes; callers check for room first. */
+		gc_fail("unsupported", "no room beside %s in its directory block", name);
+		rc = -1;
+	}
+	if (rc == 0)
+		rc = fsx_remove(dir, tmp) || fsx_touch(dir) ? -1 : 0;
+	else {
+		struct gc_error saved = gc_err;
+
+		gc_clear_error();
+		fsx_remove(dir, tmp);
+		gc_err = saved;
+	}
+out:
+	free(tmp);
+	return rc;
+}
+
+/* Sets the modification time; where the inode has no room for
+ * nanoseconds they are dropped. Returns what is stored. */
+int fsx_set_mtime_ns(ext2_ino_t ino, long long *sec, long *nsec)
+{
+	struct ext2_inode_large inode;
+
+	if (fsx_read_inode(ino, &inode))
+		return -1;
+	inode.i_mtime = (__u32) *sec;
+	if (has_extra(&inode, EXTRA_END(i_mtime_extra)))
+		inode.i_mtime_extra = extra_ns(*sec, *nsec);
+	else
+		*nsec = 0;
+	return fsx_write_inode(ino, &inode);
+}
+
+/* ---- random access to a file on the card ---- */
+
+struct fsx_reader {
+	struct ext2_inode_large inode;
+	struct run *runs;
+	size_t count;
+	unsigned long long size;
+	unsigned char *block;
+};
+
+int fsx_reader_open(ext2_ino_t ino, struct fsx_reader **out)
+{
+	struct fsx_reader *r = calloc(1, sizeof(*r));
+
+	if (!r) {
+		fputs("gizlet-card: out of memory\n", stderr);
+		exit(1);
+	}
+	if (fsx_read_inode(ino, &r->inode)) {
+		free(r);
+		return -1;
+	}
+	if (!LINUX_S_ISREG(r->inode.i_mode) || (r->inode.i_flags & EXT4_INLINE_DATA_FL)) {
+		free(r);
+		return gc_fail("invalid", "inode %u is not a regular file", ino);
+	}
+	if (collect_runs(ino, &r->inode, &r->runs, &r->count)) {
+		free(r);
+		return -1;
+	}
+	r->size = EXT2_I_SIZE(&r->inode);
+	r->block = gc_xmalloc(FS->blocksize);
+	*out = r;
+	return 0;
+}
+
+unsigned long long fsx_reader_size(struct fsx_reader *r)
+{
+	return r->size;
+}
+
+void fsx_reader_close(struct fsx_reader *r)
+{
+	if (!r)
+		return;
+	free(r->runs);
+	free(r->block);
+	free(r);
+}
+
+int fsx_reader_pread(void *priv, unsigned long long off, void *buf, size_t len, size_t *got)
+{
+	struct fsx_reader *r = priv;
+	unsigned bs = FS->blocksize;
+	unsigned char *out = buf;
+	size_t done = 0;
+
+	if (off >= r->size)
+		len = 0;
+	else if (len > r->size - off)
+		len = (size_t) (r->size - off);
+	while (done < len) {
+		blk64_t lblk = (off + done) / bs;
+		size_t boff = (size_t) ((off + done) % bs), lo = 0, hi = r->count, n;
+		const struct run *run = NULL;
+		errcode_t err;
+
+		while (lo < hi) {
+			size_t mid = (lo + hi) / 2;
+
+			if (r->runs[mid].lblk + r->runs[mid].len <= lblk)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if (lo < r->count && r->runs[lo].lblk <= lblk)
+			run = &r->runs[lo];
+		if (!run || run->uninit) {
+			n = bs - boff < len - done ? bs - boff : len - done;
+			memset(out + done, 0, n);
+			done += n;
+			continue;
+		}
+		if (!boff && len - done >= bs) {
+			blk64_t contig = run->lblk + run->len - lblk, blocks = (len - done) / bs;
+
+			if (blocks > contig)
+				blocks = contig;
+			if (blocks > CHUNK_BLOCKS)
+				blocks = CHUNK_BLOCKS;
+			err = io_channel_read_blk64(FS->io, run->pblk + (lblk - run->lblk),
+						    (int) blocks, out + done);
+			if (err)
+				return gc_fail_ext2(err, "reading a file on the card");
+			done += (size_t) (blocks * bs);
+			continue;
+		}
+		err = io_channel_read_blk64(FS->io, run->pblk + (lblk - run->lblk), 1, r->block);
+		if (err)
+			return gc_fail_ext2(err, "reading a file on the card");
+		n = bs - boff < len - done ? bs - boff : len - done;
+		memcpy(out + done, r->block + boff, n);
+		done += n;
+	}
+	*got = done;
+	return 0;
 }

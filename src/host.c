@@ -318,6 +318,34 @@ long long host_read(struct host_file *f, void *buf, size_t len)
 	return n;
 }
 
+int host_pread(void *priv, unsigned long long off, void *buf, size_t len, size_t *got)
+{
+	struct host_file *f = priv;
+	size_t done = 0;
+
+	while (done < len) {
+		DWORD n = 0, want = len - done > (1u << 30) ? (1u << 30) : (DWORD) (len - done);
+		unsigned long long at = off + done;
+		OVERLAPPED ov;
+
+		memset(&ov, 0, sizeof(ov));
+		ov.Offset = (DWORD) at;
+		ov.OffsetHigh = (DWORD) (at >> 32);
+		if (!ReadFile(f->h, (char *) buf + done, want, &n, &ov)) {
+			last_error = GetLastError();
+			if (last_error == ERROR_HANDLE_EOF)
+				break;
+			return gc_fail("io", "reading a file on the computer: Windows error %lu",
+				       (unsigned long) last_error);
+		}
+		if (!n)
+			break;
+		done += n;
+	}
+	*got = done;
+	return 0;
+}
+
 int host_write(struct host_file *f, const void *buf, size_t len)
 {
 	while (len) {
@@ -567,6 +595,28 @@ long long host_read(struct host_file *f, void *buf, size_t len)
 		gc_fail("io", "reading a file on the computer: %s", strerror(errno));
 		return -1;
 	}
+}
+
+int host_pread(void *priv, unsigned long long off, void *buf, size_t len, size_t *got)
+{
+	struct host_file *f = priv;
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t n = pread(f->fd, (char *) buf + done, len - done, (off_t) (off + done));
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			last_errno = errno;
+			return gc_fail("io", "reading a file on the computer: %s", strerror(errno));
+		}
+		if (n == 0)
+			break;
+		done += (size_t) n;
+	}
+	*got = done;
+	return 0;
 }
 
 int host_write(struct host_file *f, const void *buf, size_t len)

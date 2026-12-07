@@ -47,5 +47,13 @@ utf8proc 2.12.0 (https://github.com/JuliaStrings/utf8proc)
   third_party/utf8proc/: MIT "expat" license and the Unicode data license
   (third_party/utf8proc/LICENSE.md).
 
+miniz 3.1.2 (https://github.com/richgel999/miniz)
+  third_party/miniz/miniz.c, miniz.h: MIT license (third_party/miniz/LICENSE),
+  Copyright 2013-2014 RAD Game Tools and Valve Software, Copyright 2010-2014
+  Rich Geldreich and Tenacious Software LLC. The amalgamated files from the
+  release archive miniz-3.1.2.zip (SHA-256
+  f0446d863f9c19926ad9483c523fdc42e42b8d4a6a431d27e09d49c79a140d9a),
+  unmodified; only its inflate (tinfl) is built.
+
 The ext2fs Windows-port shim headers in config/ (config.h, blkid/blkid.h,
 mingw/arpa/inet.h) are gizlet-card's own, GPL v2.

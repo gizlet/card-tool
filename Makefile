@@ -25,11 +25,15 @@ ET_SRC := $(addprefix $(E2FS)/lib/et/,com_err.c com_right.c error_message.c \
 JOURNAL_SRC := $(E2FS)/e2fsck/recovery.c $(E2FS)/e2fsck/revoke.c src/journal.c
 APP_SRC := src/main.c src/util.c src/disk.c src/host.c src/card.c src/fsx.c \
 	src/names.c src/sha256.c src/op_info.c src/op_stage.c src/op_files.c \
-	src/op_grow.c src/stubs.c
-THIRD_SRC := third_party/cjson/cJSON.c third_party/utf8proc/utf8proc.c
+	src/op_grow.c src/op_install.c src/json.c src/ustr.c src/zip.c \
+	src/dirblk.c src/stubs.c
+THIRD_SRC := third_party/cjson/cJSON.c third_party/utf8proc/utf8proc.c \
+	third_party/miniz/miniz.c
 
 CPPFLAGS := -Iconfig -I$(E2FS)/lib -I$(E2FS)/e2fsck -Ithird_party/cjson \
-	-Ithird_party/utf8proc -DUTF8PROC_STATIC -D_GNU_SOURCE \
+	-Ithird_party/utf8proc -Ithird_party/miniz -DUTF8PROC_STATIC \
+	-DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS \
+	-DMINIZ_NO_DEFLATE_APIS -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES -D_GNU_SOURCE \
 	-D_FILE_OFFSET_BITS=64
 CFLAGS := -std=gnu11 -O2 -g0
 WARN := -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare

@@ -1,0 +1,979 @@
+"""install and uninstall, against the handheld's own installer.
+
+    GIZLET_REF=.../gizlet-cli GC_BIN=... E2FS_SBIN=... GC_WORK=... \\
+        python3 tests/test_install.py [TEST-NAME-FILTER...]
+
+The reference is the CLI of the gizlet/os v0.5.1 launcher (`cargo build
+--bin gizlet-cli` in launcher/). Each case starts from one card image: the
+image gets the changes from gizlet-card, and a copy of its files (debugfs
+rdump) gets the same changes from `gizlet inbox apply`, run under umask 077
+as on the handheld; then the two trees must be the same (paths, contents,
+modes, owners), lock files, cut-short *.tmp files, device/info.json and
+the inbox's own files aside. Run as root (as CI does) the owners are
+compared too. Without GIZLET_REF only the cases that need no reference run.
+GC_STORE=1 also installs two packages downloaded from the Store.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import urllib.request
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import lib  # noqa: E402
+from lib import MiB, Failure, check, eq, test  # noqa: E402
+
+REF = os.environ.get("GIZLET_REF", "")
+STORE = os.environ.get("GC_STORE") == "1"
+TARGET = "aarch64-unknown-linux-gnu"
+PROFILE = lib.PROFILE
+APPS = "device/packages/apps"
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def need_ref():
+    if not REF:
+        raise Skip("no GIZLET_REF")
+
+
+class Skip(Exception):
+    pass
+
+
+def skippable(fn):
+    def wrapped():
+        try:
+            return fn()
+        except Skip as e:
+            return f"skipped ({e})"
+    wrapped.__name__ = fn.__name__
+    return test(wrapped)
+
+
+# ---- packages ----
+
+def deflate(data, finish=True):
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return c.compress(data) + (c.flush() if finish else c.flush(zlib.Z_SYNC_FLUSH))
+
+
+def zip_bytes(entries, eocd=None):
+    """A zip with full control of each entry: name (str or bytes), data,
+    mode (Unix st_mode, or None), method, made_by, flags, extra, comment,
+    local_name, local_sig, size, compressed."""
+    out, cd = bytearray(), bytearray()
+    for e in entries:
+        name = e["name"].encode() if isinstance(e["name"], str) else e["name"]
+        data = e.get("data", b"")
+        method = e.get("method", 8)
+        if "compressed" in e:
+            comp = e["compressed"]
+        elif method == 8:
+            comp = deflate(data)
+        else:
+            comp = data
+        mode = e.get("mode", 0o100644)
+        made_by = e.get("made_by", 0x031e if mode is not None else 0x0014)
+        external = (mode << 16) if mode is not None else 0
+        if name.endswith(b"/"):
+            external |= 0x10
+        flags = e.get("flags", 0x800)
+        size = e.get("size", len(data))
+        local_name = e.get("local_name", name)
+        extra, comment = e.get("extra", b""), e.get("comment", b"")
+        offset = len(out)
+        out += struct.pack("<IHHHHHIIIHH", e.get("local_sig", 0x04034b50), 20, flags, method,
+                           0, 0, zlib.crc32(data), len(comp), size, len(local_name), 0)
+        out += local_name + comp
+        cd += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014b50, made_by, 20, flags, method, 0, 0,
+                          zlib.crc32(data), len(comp), size, len(name), len(extra),
+                          len(comment), 0, 0, external, offset)
+        cd += name + extra + comment
+    n = len(entries)
+    eo = dict(disk=0, cd_disk=0, here=n, total=n, cd_size=len(cd), cd_off=len(out))
+    eo.update(eocd or {})
+    out += cd
+    out += struct.pack("<IHHHHIIH", 0x06054b50, eo["disk"], eo["cd_disk"], eo["here"],
+                       eo["total"], eo["cd_size"], eo["cd_off"], 0)
+    return bytes(out)
+
+
+def manifest(app, version="1.0.0", target=TARGET, tier="lite", entry="bin/run", **more):
+    m = {"id": app, "name": f"Test {app}", "version": version, "tier": tier,
+         "target": target, "entry": entry}
+    m.update(more)
+    return json.dumps(m).encode()
+
+
+def elf(interp):
+    """A 64-bit little-endian ELF header with two program headers, one of
+    them PT_INTERP (3) when interp."""
+    h = bytearray(64)
+    h[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<QHH", h, 32, 64, 0, 0)
+    struct.pack_into("<HHH", h, 54, 56, 2, 0)
+    ph = struct.pack("<II", 1, 5) + bytes(48) + struct.pack("<II", 3 if interp else 4, 4) + bytes(48)
+    return bytes(h) + ph + b"\x00" * 100
+
+
+def app_files(version="1.0.0", seed=1):
+    import random
+    r = random.Random(seed)
+    big = bytes(r.getrandbits(8) for _ in range(150000))
+    return [
+        dict(name="bin/", mode=0o040755),
+        dict(name="bin/run", data=b"#!/bin/sh\necho " + version.encode() + b"\n", mode=0o100644),
+        dict(name="assets/deep/a/b/c.txt", data=b"deep " * 300),
+        dict(name="assets/big.bin", data=big, mode=0o100600),
+        dict(name="tool", data=b"tool " + version.encode(), mode=0o100700),
+        dict(name="stored.txt", data=b"stored, not deflated\n" * 50, method=0),
+        dict(name="empty", data=b""),
+        dict(name="dos.bin", data=b"made on DOS", mode=0o100755, made_by=0x0014),
+        dict(name="no-mode.txt", data=b"no mode", mode=None),
+        dict(name="Mixed Case/ünïcode ✓.txt", data="你好".encode()),
+        dict(name="dirmode", mode=0o040750),
+        dict(name="share/locale/zh/x.mo", data=version.encode() * 1000, mode=0o100664),
+    ]
+
+
+def is_file(f):
+    name = f["name"] if isinstance(f["name"], str) else f["name"].decode(errors="replace")
+    return not name.endswith("/") and not (f.get("mode") or 0) & 0o040000
+
+
+def package(app, version="1.0.0", files=None, mf=None, sums=None, extra_entries=(),
+            eocd=None, **mfargs):
+    """A .gzl: files, manifest.json and CHECKSUMS listing every file."""
+    files = list(app_files(version) if files is None else files)
+    files.append(dict(name="manifest.json", data=mf if mf is not None else manifest(app, version, **mfargs)))
+    if sums is None:
+        sums = "".join(f"{sha(f.get('data', b''))}  "
+                       f"{f['name'] if isinstance(f['name'], str) else f['name'].decode(errors='replace')}\n"
+                       for f in files if is_file(f))
+    files.append(dict(name="CHECKSUMS", data=sums if isinstance(sums, bytes) else sums.encode()))
+    return zip_bytes(files + list(extra_entries), eocd)
+
+
+def write_pkg(name, data):
+    p = lib.path("pkgs", name)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as f:
+        f.write(data)
+    return p
+
+
+# ---- images and trees ----
+
+def base_image(name, size=96 * MiB, boot_profile=True, dirs=True, cmds=()):
+    img = lib.path(name)
+    lib.mkfs(img, size)
+    with open(lib.path("boot-profile"), "w") as f:
+        f.write(PROFILE + "\n")
+    c = []
+    if dirs:
+        c += ["mkdir /device/packages", f"mkdir /{APPS}", "mkdir /device/store"]
+    if boot_profile:
+        c += [f"write {lib.path('boot-profile')} /device/boot-profile"]
+    lib.debugfs(img, c + list(cmds), write=True)
+    return img
+
+
+def put_file(img, path, data, mode=None):
+    src = lib.path("put.tmp")
+    with open(src, "wb") as f:
+        f.write(data)
+    cmds = [f'write {src} "{path}"']
+    if mode is not None:
+        cmds.append(f'sif "{path}" mode 0{0o100000 | mode:o}')
+    lib.debugfs(img, cmds, write=True)
+
+
+def rdump(img, dest):
+    shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(dest)
+    lib.debugfs(img, [f'rdump /device /profiles "{dest}"'])
+    restore_mtimes(img, dest)
+    return dest
+
+
+def restore_mtimes(img, dest):
+    """rdump sets whole seconds; the install stamp is the manifest's mtime
+    to the nanosecond, as the handheld's stat(2) reads it."""
+    apps = os.path.join(dest, APPS)
+    names = sorted(n for n in os.listdir(apps) if os.path.isfile(os.path.join(apps, n, "manifest.json"))
+                   and not os.path.islink(os.path.join(apps, n, "manifest.json"))) \
+        if os.path.isdir(apps) else []
+    if not names:
+        return
+    out = lib.debugfs(img, [f'stat "/{APPS}/{n}/manifest.json"' for n in names])
+    times = re.findall(r"^\s*mtime: 0x([0-9a-f]+)(?::([0-9a-f]+))? --", out, re.M)
+    eq(len(times), len(names), "mtimes")
+    for n, (lo, extra) in zip(names, times):
+        sec = struct.unpack("<i", struct.pack("<I", int(lo, 16)))[0]
+        ns = 0
+        if extra:
+            sec += (int(extra, 16) & 3) << 32
+            ns = int(extra, 16) >> 2
+        p = os.path.join(apps, n, "manifest.json")
+        os.utime(p, ns=(os.stat(p).st_atime_ns, sec * 10**9 + ns), follow_symlinks=False)
+
+
+def ignored(rel):
+    base = rel.rsplit("/", 1)[-1]
+    return (rel in ("device/info.json", "device/store/inbox-names.json", f"{APPS}/.lock",
+                    "device/store/.lock", "device/packages/services/.lock", "profiles/.lock")
+            or rel == "device/inbox" or rel.startswith("device/inbox/")
+            or rel.startswith("device/store/inbox-run")
+            or rel.startswith(f"{APPS}/.running-") or base.endswith(".tmp"))
+
+
+def host_tree(root, skip=()):
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for n in sorted(dirnames + filenames):
+            p = os.path.join(dirpath, n)
+            rel = os.path.relpath(p, root).replace(os.sep, "/")
+            if ignored(rel) or rel in skip:
+                continue
+            st = os.lstat(p)
+            if stat.S_ISDIR(st.st_mode):
+                kind = ("dir",)
+            elif stat.S_ISLNK(st.st_mode):
+                kind = ("link", os.readlink(p))
+            else:
+                with open(p, "rb") as f:
+                    kind = ("file", sha(f.read()))
+            out[rel] = kind + (oct(stat.S_IMODE(st.st_mode)), st.st_uid, st.st_gid)
+    return out
+
+
+def tree_diff(a, b):
+    lines = []
+    for k in sorted(set(a) | set(b)):
+        if a.get(k) != b.get(k):
+            lines.append(f"  {k}: card {a.get(k)} / reference {b.get(k)}")
+    return "\n".join(lines[:40]) + (f"\n  ... {len(lines)} differences" if len(lines) > 40 else "")
+
+
+def run_ref(prefix, args, check_rc=True):
+    env = dict(os.environ, GIZLET_PREFIX=prefix, GIZLET_TARGET=TARGET,
+               GIZLET_MIRROR="http://127.0.0.1:9", HOME=lib.path("ref-home"))
+    env.pop("GIZLET_TIER", None)
+    os.makedirs(env["HOME"], exist_ok=True)
+    p = subprocess.run([REF] + args, env=env, capture_output=True,
+                       preexec_fn=lambda: os.umask(0o077))
+    if check_rc and p.returncode:
+        raise Failure(f"gizlet {' '.join(args)} failed ({p.returncode}): "
+                      f"{p.stdout.decode(errors='replace')}{p.stderr.decode(errors='replace')}")
+    return p
+
+
+class Pair:
+    """A card image, changed by gizlet-card, and a copy of its files,
+    changed by the reference."""
+    plans = 0
+
+    def __init__(self, name, img):
+        need_ref()
+        self.name, self.img = name, img
+        self.ref = rdump(img, lib.path(name + "-ref"))
+
+    def install(self, pkg_path, app, version="1.0.0", origin=None, favorite=False,
+                expect=True, inbox=None):
+        """expect: True, or the error code gizlet-card must give (the
+        reference must reject the change too)."""
+        data = open(pkg_path, "rb").read()
+        args = {"app": app, "size": len(data), "sha256": sha(data), "origin": origin,
+                "favorite": favorite}
+        if inbox:
+            args["inbox"] = inbox
+        else:
+            args["src"] = pkg_path
+        ours = lib.gc("install", args, dev=self.img, ok=expect)
+        change = {"op": "install", "id": app, "kind": "app", "file": inbox or "p.gzl",
+                  "version": version, "size": len(data), "sha256": sha(data),
+                  "favorite": favorite}
+        if origin:
+            change.update(origin)
+        theirs = self.apply([change], {change["file"]: data})
+        want = "done" if expect is True else "rejected"
+        eq(theirs[0]["status"], want, f"reference outcome for {app} ({theirs[0]})")
+        return ours, theirs[0]
+
+    def uninstall(self, app, removed=True):
+        ours = lib.gc("uninstall", {"app": app}, dev=self.img)
+        eq(ours, {"removed": removed}, "uninstall result")
+        theirs = self.apply([{"op": "uninstall", "id": app, "kind": "app"}], {})
+        eq(theirs[0]["status"], "done", f"reference uninstall ({theirs[0]})")
+        return ours
+
+    def apply(self, changes, files):
+        Pair.plans += 1
+        inbox = os.path.join(self.ref, "device", "inbox")
+        os.makedirs(inbox, mode=0o700, exist_ok=True)
+        for n, b in files.items():
+            with open(os.path.join(inbox, n), "wb") as f:
+                f.write(b)
+        plan = {"schema": 1, "id": f"test-{Pair.plans}", "from": "test", "changes": changes}
+        with open(os.path.join(inbox, "plan.json"), "w") as f:
+            json.dump(plan, f)
+        run_ref(self.ref, ["inbox", "apply"])
+        with open(os.path.join(inbox, "results.json")) as f:
+            return json.load(f)["results"]
+
+    def compare(self, skip=()):
+        ours = host_tree(rdump(self.img, lib.path(self.name + "-card")), skip)
+        theirs = host_tree(self.ref, skip)
+        if ours != theirs:
+            raise Failure(f"{self.name}: the trees differ:\n{tree_diff(ours, theirs)}")
+        lib.fsck(self.img)
+        return len(ours)
+
+
+def origins_bytes(root):
+    p = os.path.join(root, "device", "store", "origins.json")
+    return open(p, "rb").read() if os.path.exists(p) else None
+
+
+ORIGIN = {"repo": "github.com/gizlet-test/hello", "repository_id": 4242, "channel": "stable"}
+
+
+# ---- equivalence ----
+
+@skippable
+def test_install_update_uninstall():
+    img = base_image("iu.img")
+    pair = Pair("iu", img)
+    v1 = write_pkg("hello-1.gzl", package("io.test.hello", "1.0.0"))
+    ours, _ = pair.install(v1, "io.test.hello", "1.0.0", ORIGIN, favorite=True)
+    eq((ours["id"], ours["version"], ours["replaced"], ours["starred"]),
+       ("io.test.hello", "1.0.0", None, True), "first install")
+    eq(ours["files"], len(app_files()) - 2 + 2, "files")
+    pair.compare()
+    v2 = write_pkg("hello-2.gzl", package("io.test.hello", "2.0.0", files=app_files("2.0.0", 2)))
+    ours, _ = pair.install(v2, "io.test.hello", "2.0.0", dict(ORIGIN, channel="dev"), favorite=True)
+    eq((ours["replaced"], ours["starred"]), ("1.0.0", True), "update")
+    pair.compare()
+    # A second app, starred after the first.
+    other = write_pkg("other.gzl", package("io.test.other", "0.1.0", files=app_files("0.1.0", 3)))
+    pair.install(other, "io.test.other", "0.1.0", None, favorite=True)
+    n = pair.compare()
+    eq(lib.cat(img, f"/profiles/{PROFILE}/launcher/inbox-stars"),
+       b"io.test.hello\nio.test.other\n", "inbox-stars")
+    pair.uninstall("io.test.hello")
+    pair.compare()
+    pair.uninstall("io.test.other")
+    pair.compare()
+    eq(lib.gc("uninstall", {"app": "io.test.other"}, dev=img), {"removed": False}, "not installed")
+    return f"{n} paths identical"
+
+
+@skippable
+def test_origin_rules():
+    img = base_image("or.img")
+    pair = Pair("or", img)
+    app = "io.test.origin"
+    v1 = write_pkg("or-1.gzl", package(app, "1.0.0"))
+    pair.install(v1, app, "1.0.0", ORIGIN)
+    v2 = write_pkg("or-2.gzl", package(app, "1.1.0", files=app_files("1.1.0", 5)))
+    # Another repository, or another repository at the same path: refused.
+    pair.install(v2, app, "1.1.0", dict(ORIGIN, repo="github.com/someone/else"), expect="origin")
+    pair.install(v2, app, "1.1.0", dict(ORIGIN, repository_id=1), expect="origin")
+    pair.compare()
+    # A local package replaces it and drops its origin.
+    pair.install(v2, app, "1.1.0", None)
+    pair.compare()
+    check(app not in json.loads(origins_bytes(pair.ref)), "origin dropped")
+    # Installed from a file: a Store package may not replace it.
+    pair.install(v1, app, "1.0.0", ORIGIN, expect="origin")
+    pair.compare()
+    # Not installed: any origin goes.
+    pair.uninstall(app)
+    pair.install(v1, app, "1.0.0", dict(ORIGIN, channel="dev"))
+    return f"{pair.compare()} paths identical"
+
+
+TRICKY_ORIGINS = rb'''{"io.test.keep": {"repo": "github.com/gizlet-test/hello", "category": "tools",
+  "repository_id": 4242, "version": "0.9", "tag": "v0.9", "sha256": "00", "channel": "dev",
+  "future": {"b": 2, "a": [1, -1, 0.5], "b": 3}, "aaa": "\u00e9\ud83d\ude00\u001f\/\b\f", "raw": "RAW"},
+ "io.test.b-other": {"repo": "github.com/o/other", "category": null, "version": "1", "tag": "v1",
+  "sha256": "ab", "channel": "nightly",
+  "floats": [0.1, -0.0, 1e-7, 1e16, 1e15, 0.000001, 1.5e300, 5e-324, 1e-400,
+   2.2250738585072014e-308, 1.7976931348623157e308, 123456789012345678901234567890,
+   9007199254740993.0, 0.30000000000000004441, 100000000000000000000000.0, 3.0e-5,
+   1.2345678901234567890123e-30, 18446744073709551616, 299792458e-5, 7e22, 8.5e22],
+  "ints": [18446744073709551615, -9223372036854775808, -0, 0, 12],
+  "e": {}, "x": [], "n": null, "t": true}}'''.replace(b"RAW", "é😀".encode())
+
+
+@skippable
+def test_origins_round_trip():
+    """origins.json as serde_json reads and writes it: unknown fields kept
+    and sorted, floats as the launcher's parser and ryu make them."""
+    img = base_image("rt.img")
+    put_file(img, "/device/store/origins.json", TRICKY_ORIGINS)
+    pair = Pair("rt", img)
+    app = "io.test.keep"
+    pkg = write_pkg("keep.gzl", package(app, "1.0.0"))
+    pair.install(pkg, app, "1.0.0", ORIGIN)
+    pair.compare()
+    got = json.loads(origins_bytes(pair.ref))
+    eq((got[app]["category"], got[app]["future"]["b"]), ("tools", 3), "category and fields kept")
+    # Another app's origin, dropped by an uninstall.
+    lib.debugfs(img, [f"mkdir /{APPS}/io.test.b-other"], write=True)
+    put_file(img, f"/{APPS}/io.test.b-other/manifest.json",
+             manifest("io.test.b-other", "1", entry="x"))
+    os.makedirs(os.path.join(pair.ref, APPS, "io.test.b-other"), exist_ok=True)
+    shutil.copy(lib.path("put.tmp"), os.path.join(pair.ref, APPS, "io.test.b-other", "manifest.json"))
+    os.chmod(os.path.join(pair.ref, APPS, "io.test.b-other", "manifest.json"), 0o644)
+    os.chmod(os.path.join(pair.ref, APPS, "io.test.b-other"), 0o755)
+    pair.uninstall("io.test.b-other")
+    pair.compare()
+    # An origins.json that does not parse (no tag) reads as none: an
+    # uninstall writes {}.
+    put_file(img, "/device/store/origins.json",
+             b'{"io.test.keep": {"repo": "github.com/gizlet-test/hello", "version": "1", "sha256": "x"}}')
+    shutil.copy(lib.path("put.tmp"), os.path.join(pair.ref, "device/store/origins.json"))
+    pair.uninstall(app)
+    n = pair.compare()
+    eq(origins_bytes(pair.ref), b"{}", "origins.json")
+    return f"{n} paths identical"
+
+
+@skippable
+def test_recovery_first():
+    """What a cut-short install left: recovery runs before the next one."""
+    img = base_image("rc.img")
+    old = package("io.test.cut", "1.0.0")
+    pair_img = img
+    # The old version as .old-<id> with no <id>, junk staging and removal
+    # folders, and pending.json of an install that landed for another app.
+    pkg = write_pkg("cut.gzl", old)
+    lib.gc("install", {"app": "io.test.cut", "src": pkg, "size": len(old), "sha256": sha(old),
+                       "origin": ORIGIN}, dev=img)
+    land = package("io.test.landed", "3.0.0", files=app_files("3.0.0", 9))
+    lpkg = write_pkg("landed.gzl", land)
+    lib.gc("install", {"app": "io.test.landed", "src": lpkg, "size": len(land), "sha256": sha(land),
+                       "origin": None}, dev=img)
+    pending = json.dumps(["io.test.landed", {"repo": "github.com/x/landed", "repository_id": 7,
+                                             "version": "3.0.0", "tag": "v3.0.0",
+                                             "sha256": "11" * 32, "channel": "stable",
+                                             "extra": [1.5]}, "1.000000000"]).encode()
+    put_file(img, "/device/store/pending.json", pending, 0o600)
+    lib.debugfs(img, [f"cd /{APPS}", "link io.test.cut .old-io.test.cut", "unlink io.test.cut",
+                      "mkdir .install-4711", "mkdir .install-4711/sub", "mkdir .remove-io.test.x-12"],
+                write=True)
+    pair = Pair("rc", pair_img)
+    other = write_pkg("rc-other.gzl", package("io.test.next", "1.0.0", files=app_files("1.0.0", 4)))
+    pair.install(other, "io.test.next", "1.0.0", None)
+    n = pair.compare()
+    tree = lib.ls_tree(img, APPS)
+    check("io.test.cut/manifest.json" in tree and ".old-io.test.cut" not in tree, "backup restored")
+    check("io.test.landed" in json.loads(origins_bytes(pair.ref)), "pending origin committed")
+    return f"{n} paths identical"
+
+
+@skippable
+def test_package_variants():
+    """Packages both installers accept, unpacked identically."""
+    img = base_image("pv.img")
+    pair = Pair("pv", img)
+    cases = []
+    files = app_files("1.0.0", 11)
+    # CHECKSUMS: uppercase hex, CRLF, blank lines, any order.
+    listed = [f for f in files + [dict(name="manifest.json", data=manifest("io.test.sums"))] if is_file(f)]
+    sums = "\r\n".join(f"{sha(f.get('data', b'')).upper()}  {f['name']}" for f in reversed(listed))
+    cases.append(("io.test.sums", "1.0.0", package("io.test.sums", files=files, sums="\n  \n" + sums + "\r\n\r\n")))
+    # schema 2 app, unknown fields with lone surrogates, runtime 1.
+    mf = (b'{"schema": 2, "kind": "app", "runtime": 1, "id": "io.test.schema2", "name": "S", '
+          b'"version": "1", "tier": "lite", "target": "' + TARGET.encode() +
+          b'", "entry": "bin/run", "later": {"x": "\\ud800", "y": [1e999999999999]}, '
+          b'"names": {"zh": "\\u4e2d"}}')
+    deep = b'{"schema": 1, "zz": ' + b"[" * 300 + b"]" * 300 + b"," + manifest("io.test.deep")[1:]
+    cases.append(("io.test.schema2", "1", package("io.test.schema2", "1", mf=mf)))
+    cases.append(("io.test.deep", "1.0.0", package("io.test.deep", mf=deep)))
+    # A static musl program, and a full-tier package's twin for lite.
+    musl = [dict(name="bin/run", data=elf(False), mode=0o100755), dict(name="lib/x.so", data=elf(True))]
+    cases.append(("io.test.musl", "1.0.0", package("io.test.musl", files=musl,
+                                                    target="aarch64-unknown-linux-musl")))
+    # Bytes after a deflate stream's end, files with no folder entries, a
+    # 128-character ID, an entry file with no execute bit.
+    long_id = "io." + "a" * 60 + "." + "b" * 61
+    trailing = [dict(name="bin/run", data=b"x" * 5000, compressed=deflate(b"x" * 5000) + b"junk"),
+                dict(name="a/b/c/d/e/f/g.txt", data=b"g")]
+    cases.append((long_id, "1.0.0", package(long_id, files=trailing)))
+    for app, version, data in cases:
+        p = write_pkg(app + ".gzl", data)
+        pair.install(p, app, version)
+    n = pair.compare()
+    modes = lib.ls_tree(img, f"{APPS}/io.test.sums")
+    eq(oct(modes["bin/run"][0]), oct(0o100755), "the entry is executable")
+    eq(oct(modes["tool"][0]), oct(0o100755), "an executable file")
+    eq(oct(modes["dos.bin"][0]), oct(0o100644), "a DOS entry's mode is ignored")
+    eq(oct(modes["assets/big.bin"][0]), oct(0o100644), "0600 becomes 0644")
+    eq(oct(modes["assets"][0]), oct(0o040700), "folders 0700")
+    eq(modes["bin/run"][1:3], (0, 0), "root's")
+    return f"{len(cases)} packages, {n} paths identical"
+
+
+def zip_manifest(data):
+    import io
+    import zipfile
+    return zipfile.ZipFile(io.BytesIO(data)).read("manifest.json")
+
+
+def listing(files, app):
+    return "".join(f"{sha(x.get('data', b''))}  {x['name']}\n" for x in files if is_file(x)) + \
+        f"{sha(manifest(app))}  manifest.json\n"
+
+
+def bad_packages():
+    """(label, app, package, gizlet-card's code): packages both refuse."""
+    app = "io.test.bad"
+    f = app_files("1.0.0", 7)
+    big = [dict(name=f"n{i}", data=b"", method=0) for i in range(20001)]
+    out = [
+        ("split archive", package(app, eocd=dict(disk=1)), "invalid"),
+        ("counts differ", package(app, eocd=dict(here=3)), "invalid"),
+        ("ZIP64 count", package(app, eocd=dict(here=0xffff, total=0xffff)), "invalid"),
+        ("ZIP64 size", package(app, eocd=dict(cd_size=0xffffffff)), "invalid"),
+        ("too many files", package(app, files=big), "invalid"),
+        ("directory over 16 MiB", package(app, files=f + [dict(name=f"c{i}", data=b"", comment=b"c" * 65000)
+                                                          for i in range(260)]), "invalid"),
+        ("encrypted", package(app, files=f + [dict(name="enc", data=b"x", flags=0x801)]), "invalid"),
+        ("strong encryption", package(app, files=f + [dict(name="enc", data=b"x", flags=0x840)]), "invalid"),
+        ("not ASCII, no UTF-8 flag", package(app, files=f + [dict(name="café", data=b"x", flags=0)]), "invalid"),
+        ("not UTF-8", package(app, files=f + [dict(name=b"bad\xff", data=b"x")]), "invalid"),
+        ("Unicode Path extra", package(app, files=f + [dict(name="up", data=b"x",
+                                                            extra=struct.pack("<HH", 0x7075, 1) + b"\x01")]), "invalid"),
+        ("folder by mode, method 99", package(app, files=f + [dict(name="d", mode=0o040755, method=99)]), "invalid"),
+        ("symbolic link", package(app, files=f + [dict(name="ln", data=b"bin/run", mode=0o120777)]), "invalid"),
+        ("device", package(app, files=f + [dict(name="dev", data=b"", mode=0o020644)]), "invalid"),
+        ("setuid", package(app, files=f + [dict(name="su", data=b"x", mode=0o104755)]), "invalid"),
+        ("method 12", package(app, files=f + [dict(name="bz", data=b"x", method=12, compressed=b"x")]), "invalid"),
+        ("ASCII case twins", package(app, files=f + [dict(name="Read.me", data=b"1"), dict(name="read.ME", data=b"2")]), "invalid"),
+        ("Unicode case twins", package(app, files=f + [dict(name="Été", data=b"1"),
+                                                       dict(name="été", data=b"2")]), "invalid"),
+        ("dotted I twins", package(app, files=f + [dict(name="İ", data=b"1"), dict(name="i̇", data=b"2")]), "invalid"),
+        ("final sigma twins", package(app, files=f + [dict(name="ΟΣ", data=b"1"), dict(name="ος", data=b"2")]), "invalid"),
+        ("file and folder", package(app, files=f + [dict(name="data", data=b"1"), dict(name="DATA/x", data=b"2")]), "invalid"),
+        ("over 8 GiB", package(app, files=f + [dict(name=f"h{i}", data=b"", size=0xfffffff0, method=0) for i in range(3)]), "invalid"),
+        ("manifest over 64 KiB", package(app, mf=manifest(app, pad="x" * 70000)), "invalid"),
+        ("CHECKSUMS over 4 MiB", package(app, files=f, sums=listing(f, app) + "\n" * (4 * MiB)), "invalid"),
+        ("local name differs", package(app, files=f + [dict(name="ln.txt", data=b"x", local_name=b"other.txt")]), "invalid"),
+        ("local header damaged", package(app, files=f + [dict(name="ls.txt", data=b"x", local_sig=0x12345678)]), "invalid"),
+        ("no manifest", zip_bytes(f + [dict(name="CHECKSUMS", data=b"")]), "invalid"),
+        ("no CHECKSUMS", zip_bytes(f + [dict(name="manifest.json", data=manifest(app))]), "invalid"),
+        ("wrong size", package(app, files=f + [dict(name="short", data=b"abc", size=4)]), "checksum"),
+        ("corrupt deflate", package(app, files=f + [dict(name="cd", data=b"y" * 100, compressed=b"\xff" * 20)]), "invalid"),
+        ("incomplete deflate", package(app, files=f + [dict(name="inc", data=b"z" * 5000,
+                                                            compressed=deflate(b"z" * 5000, False))]), "invalid"),
+        ("deflate longer than its size", package(app, files=f + [dict(name="long", data=b"z" * 50, size=49)]), "checksum"),
+        ("checksum mismatch", package(app, files=f, sums="".join(f"{'0' * 64}  {x['name']}\n" for x in f if x.get("data") is not None)), "checksum"),
+        ("bad CHECKSUMS line", package(app, files=f, sums="abc def\n"), "checksum"),
+        ("CHECKSUMS lists itself", package(app, files=[dict(name="bin/run", data=b"r")],
+                                           sums=f"{sha(b'r')}  bin/run\n{sha(manifest(app))}  manifest.json\n{'0' * 64}  CHECKSUMS\n"), "checksum"),
+        ("CHECKSUMS not UTF-8", package(app, files=[dict(name="bin/run", data=b"r")], sums=b"\xff\xfe\n"), "checksum"),
+        ("a file not listed", package(app, files=[dict(name="bin/run", data=b"r"), dict(name="x", data=b"x")],
+                                      sums=f"{sha(b'r')}  bin/run\n{sha(manifest(app))}  manifest.json\n"), "checksum"),
+        ("listed twice", package(app, files=[dict(name="bin/run", data=b"r")],
+                                 sums=f"{sha(b'r')}  bin/run\n{sha(b'r')}  bin/run\n{sha(manifest(app))}  manifest.json\n"), "checksum"),
+        ("another app's ID", package("io.test.other"), "invalid"),
+        ("a service", package(app, mf=manifest(app, schema=2, kind="service")), "unsupported"),
+        ("not JSON", package(app, mf=b"{nope"), "invalid"),
+        ("trailing comma", package(app, mf=manifest(app)[:-1] + b",}"), "invalid"),
+        ("duplicate field", package(app, mf=b'{"id":"' + app.encode() + b'",' + manifest(app)[1:]), "invalid"),
+        ("byte order mark", package(app, mf=b"\xef\xbb\xbf" + manifest(app)), "invalid"),
+        ("an array", package(app, mf=b"[" + manifest(app) + b"]"), "invalid"),
+        ("runtime 2", package(app, mf=manifest(app, runtime=2)), "invalid"),
+        ("schema 2 without kind", package(app, mf=manifest(app, schema=2)), "invalid"),
+        ("schema 1 service", package(app, mf=manifest(app, kind="service")), "invalid"),
+        ("blank name", package(app, mf=manifest(app, name=" 　\t")), "invalid"),
+        ("entry outside", package(app, entry="../run"), "invalid"),
+        ("icon with a colon", package(app, icon="c:icon.png"), "invalid"),
+        ("no entry file", package(app, entry="bin/missing"), "invalid"),
+        ("entry is a folder", package(app, entry="bin"), "invalid"),
+        ("schema as float", package(app, mf=manifest(app)[:-1] + b',"schema":1.0}'), "invalid"),
+        ("two-part target", package(app, target="aarch64-linux"), "invalid"),
+        ("another target", package(app, target="x86_64-unknown-linux-gnu"), "target"),
+        ("full tier", package(app, tier="full"), "tier"),
+        ("dynamic musl", package(app, files=[dict(name="bin/run", data=elf(True), mode=0o100755)],
+                                 target="aarch64-unknown-linux-musl"), "target"),
+    ]
+    return [(label, app, data, code) for label, data, code in out]
+
+
+@skippable
+def test_rejections():
+    """Every zip, CHECKSUMS and manifest rule: both refuse, nothing changes."""
+    img = base_image("rj.img", size=64 * MiB)
+    pair = Pair("rj", img)
+    before = lib.sha256_file(img)
+    codes = {}
+    for label, app, data, code in bad_packages():
+        p = write_pkg("bad.gzl", data)
+        try:
+            ours, theirs = pair.install(p, app, "1.0.0", expect=code)
+        except Failure as e:
+            raise Failure(f"{label}: {e}")
+        codes[label] = (ours["code"], theirs.get("code"))
+        eq(lib.sha256_file(img), before, f"{label}: the card is unchanged")
+    pair.compare()
+    return f"{len(codes)} packages refused by both"
+
+
+@skippable
+def test_profiles():
+    """The stars go to the profile that boots next: boot-profile's, else the oldest."""
+    old, new = "1111111111111111", "2222222222222222"
+    with open(lib.path("p-old.ini"), "w") as f:
+        f.write("name = Old\ncreated = +100\n")
+    with open(lib.path("p-new.ini"), "w") as f:
+        f.write("created = 50x\nname = New\ncreated = 200\n")
+    img = base_image("pf.img", boot_profile=False, cmds=[
+        f"mkdir /profiles/{old}", f"write {lib.path('p-old.ini')} /profiles/{old}/profile.ini",
+        f"mkdir /profiles/{new}", f"write {lib.path('p-new.ini')} /profiles/{new}/profile.ini",
+        f"mkdir /profiles/{new}/launcher"])
+    # The fixture's own profile is created 1700000000: the oldest is `old`.
+    eq(lib.gc("info", dev=img)["boot_profile"], old, "boot_profile")
+    pair = Pair("pf", img)
+    p = write_pkg("pf.gzl", package("io.test.star"))
+    pair.install(p, "io.test.star", favorite=True)
+    # The non-Gizlet OS reference writes boot-profile when there is none.
+    pair.compare(skip={"device/boot-profile"})
+    eq(lib.cat(img, f"/profiles/{old}/launcher/inbox-stars"), b"io.test.star\n", "starred")
+    lib.debugfs(img, ["rm /device/boot-profile"], write=True)
+    put_file(img, "/device/boot-profile", f"  {new}\n".encode(), 0o600)
+    eq(lib.gc("info", dev=img)["boot_profile"], new, "boot_profile named")
+    with open(os.path.join(pair.ref, "device/boot-profile"), "w") as f:
+        f.write(f"  {new}\n")
+    os.chmod(os.path.join(pair.ref, "device/boot-profile"), 0o600)
+    # An existing stars file: invalid lines dropped on the rewrite.
+    put_file(img, f"/profiles/{new}/launcher/inbox-stars", b" io.test.a \nnot an id\nio.test.a\n", 0o600)
+    shutil.copy(lib.path("put.tmp"), os.path.join(pair.ref, f"profiles/{new}/launcher/inbox-stars"))
+    os.chmod(os.path.join(pair.ref, f"profiles/{new}/launcher/inbox-stars"), 0o600)
+    pair.install(p, "io.test.star", favorite=True)
+    pair.compare()
+    eq(lib.cat(img, f"/profiles/{new}/launcher/inbox-stars"), b"io.test.a\nio.test.star\n", "stars")
+    return "boot-profile and oldest"
+
+
+@test
+def test_no_profile():
+    """With no profile the star waits in device/inbox-stars."""
+    img = base_image("np.img", boot_profile=False)
+    lib.debugfs(img, [f"rmdir /profiles/{PROFILE}/home", f"rmdir /profiles/{PROFILE}/apps",
+                      f"rm /profiles/{PROFILE}/profile.ini", f"rmdir /profiles/{PROFILE}"], write=True)
+    eq(lib.gc("info", dev=img)["boot_profile"], None, "no boot profile")
+    for app in ("io.test.one", "io.test.two", "io.test.one"):
+        data = package(app)
+        p = write_pkg(app + ".gzl", data)
+        r = lib.gc("install", {"app": app, "src": p, "size": len(data), "sha256": sha(data),
+                               "favorite": True}, dev=img)
+        eq(r["starred"], True, "starred")
+    eq(lib.cat(img, "/device/inbox-stars"), b"io.test.one\nio.test.two\n", "device/inbox-stars")
+    eq(oct(lib.ls_tree(img, "device")["inbox-stars"][0]), oct(0o100600), "mode")
+    lib.fsck(img)
+
+
+@skippable
+def test_htree_apps():
+    """An apps folder big enough to be indexed (htree)."""
+    img = base_image("ht.img", size=128 * MiB)
+    lib.debugfs(img, [f"mkdir /{APPS}/io.test.filler-{i:03d}-{'x' * 40}" for i in range(250)], write=True)
+    lib.run([lib.tool("e2fsck"), "-fyD", img], check_rc=False)
+    lib.fsck(img)
+    flags = lib.debugfs(img, [f"stat /{APPS}"])
+    check("Flags: 0x1000" in flags or "Flags: 0x81000" in flags, f"htree: {flags[:300]}")
+    pair = Pair("ht", img)
+    p = write_pkg("ht.gzl", package("io.test.indexed"))
+    pair.install(p, "io.test.indexed", origin=ORIGIN)
+    p2 = write_pkg("ht2.gzl", package("io.test.indexed", "2.0.0", files=app_files("2.0.0", 8)))
+    pair.install(p2, "io.test.indexed", "2.0.0", origin=ORIGIN)
+    pair.compare()
+    pair.uninstall("io.test.indexed")
+    return f"{pair.compare()} paths identical"
+
+
+@skippable
+def test_inbox_source():
+    """A package already in device/inbox, installed in place."""
+    data = package("io.test.inbox")
+    name = "io.test.inbox-1.0.0-aarch64-unknown-linux-gnu-lite.gzl"
+    img = base_image("ib.img", cmds=["mkdir /device/inbox"])
+    put_file(img, f"/device/inbox/{name}", data, 0o600)
+    pair = Pair("ib", img)
+    pair.install(write_pkg(name, data), "io.test.inbox", origin=ORIGIN, inbox=name)
+    pair.compare()
+    eq(lib.cat(img, f"/device/inbox/{name}"), data, "the inbox file stays")
+    lib.gc("install", {"app": "io.test.inbox", "inbox": "nope.gzl", "size": 1, "sha256": "0" * 64},
+           dev=img, ok="not_found")
+    lib.gc("install", {"app": "io.test.inbox", "inbox": "../x.gzl", "size": 1, "sha256": "0" * 64},
+           dev=img, ok="invalid")
+    return "installed from device/inbox"
+
+
+def fetch(url):
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "gizlet-card-tests"}),
+                                  timeout=300)
+
+
+def store_package(repo):
+    """A Store package of `repo` for the handheld: offer, file, checked."""
+    url = f"https://gizlet.io/api/v1/gizlets/{repo}/install?target={TARGET}&tier=lite"
+    offer = json.loads(fetch(url).read())
+    pkg = offer["package"]
+    path = lib.path("store", pkg["file"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if not os.path.exists(path):
+        with fetch(pkg["url"]) as r, open(path + ".part", "wb") as f:
+            shutil.copyfileobj(r, f)
+        os.rename(path + ".part", path)
+    eq(lib.sha256_file(path), pkg["sha256"], f"{repo} package")
+    return offer, path
+
+
+@skippable
+def test_store_packages():
+    if not STORE:
+        raise Skip("GC_STORE=1 downloads Store packages")
+    img = base_image("st.img", size=256 * MiB)
+    pair = Pair("st", img)
+    names = []
+    for repo in ("github.com/gizlet/lights-on", "github.com/gizlet/rayui-gallery"):
+        offer, path = store_package(repo)
+        origin = {"repo": offer["repo"], "repository_id": offer["repository_id"], "channel": "stable"}
+        r, _ = pair.install(path, offer["id"], offer["version"], origin, favorite=True)
+        names.append(f"{offer['id']} {offer['version']} ({r['files']} files, {r['bytes']} bytes)")
+    n = pair.compare()
+    pair.uninstall(offer["id"])
+    pair.compare()
+    return f"{', '.join(names)}: {n} paths identical"
+
+
+# ---- without the reference ----
+
+@test
+def test_serve_install():
+    """In serve, the request number is `id` and the app's ID is `app`."""
+    img = base_image("sv.img")
+    data = package("io.test.serve")
+    p = write_pkg("serve.gzl", data)
+    s = lib.Serve(img)
+    s.send_raw(json.dumps({"id": "req-7", "op": "install", "app": "io.test.serve", "src": p,
+                           "size": len(data), "sha256": sha(data), "origin": ORIGIN,
+                           "favorite": True}))
+    progress = []
+    while True:
+        ev = s.read()
+        eq(ev["id"], "req-7", "event id")
+        if "progress" in ev:
+            progress.append(ev["progress"])
+            continue
+        break
+    check(ev["ok"], f"install: {ev}")
+    eq((ev["result"]["id"], ev["result"]["starred"]), ("io.test.serve", True), "result")
+    check(progress and all(a["done"] <= a["total"] for a in progress), "progress")
+    check(all(b["done"] >= a["done"] for a, b in zip(progress, progress[1:])), "progress grows")
+    s.send_raw(json.dumps({"id": 8, "op": "info"}))
+    info = s.read()
+    pkgs = {x["id"]: x for x in info["result"]["packages"]}
+    want = sum(len(f.get("data", b"")) for f in app_files()) + len(manifest("io.test.serve")) + \
+        len(zip_manifest_sums(data))
+    eq(pkgs["io.test.serve"]["bytes"], want, "info bytes")
+    eq(info["result"]["boot_profile"], PROFILE, "boot_profile")
+    eq(info["result"]["origins"]["io.test.serve"]["repository_id"], 4242, "origin")
+    s.send_raw(json.dumps({"id": 9, "op": "uninstall", "app": "io.test.serve"}))
+    r = s.read()
+    eq((r["id"], r["result"]), (9, {"removed": True}), "uninstall")
+    s.send_raw(json.dumps({"id": 10, "op": "uninstall", "app": "io.test.serve"}))
+    eq(s.read()["result"], {"removed": False}, "again")
+    s.send_raw(json.dumps({"id": 11, "op": "uninstall", "id_": 1}))
+    eq(s.read()["error"]["code"], "invalid", "no app")
+    eq(s.finish(), 0, "serve exit")
+    lib.fsck(img)
+    return f"{len(progress)} progress events"
+
+
+def zip_manifest_sums(data):
+    import io
+    import zipfile
+    return zipfile.ZipFile(io.BytesIO(data)).read("CHECKSUMS")
+
+
+@test
+def test_install_arguments():
+    img = base_image("ar.img")
+    data = package("io.test.args")
+    p = write_pkg("args.gzl", data)
+    good = {"app": "io.test.args", "src": p, "size": len(data), "sha256": sha(data)}
+    for bad in ({"id": "io.test.args"}, {"app": "Bad.ID"}, {"src": None, "inbox": None},
+                {"inbox": "x.gzl"}, {"size": -1}, {"sha256": sha(data)[:63]},
+                {"origin": {"repo": "gitlab.com/a/b", "repository_id": 1, "channel": "stable"}},
+                {"origin": dict(ORIGIN, channel="beta")}, {"origin": dict(ORIGIN, repository_id="1")},
+                {"favorite": 1}):
+        args = dict(good, **bad)
+        for k in [k for k, v in args.items() if v is None]:
+            del args[k]
+        if "id" in bad:
+            del args["app"]
+        lib.gc("install", args, dev=img, ok="invalid")
+    lib.gc("install", dict(good, size=len(data) + 1), dev=img, ok="checksum")
+    # Upper case is fine; the origin records lower case.
+    r = lib.gc("install", dict(good, sha256=sha(data).upper(), origin=ORIGIN), dev=img)
+    eq(lib.gc("info", dev=img)["origins"]["io.test.args"]["sha256"], sha(data), "sha256 in lower case")
+    lib.gc("uninstall", {"app": "io.test.args"}, dev=img)
+    lib.gc("install", dict(good, sha256="0" * 64), dev=img, ok="checksum")
+    lib.gc("install", dict(good, src=lib.path("pkgs", "missing.gzl")), dev=img, ok="not_found")
+    lib.gc("uninstall", {"id": "io.test.args"}, dev=img, ok="invalid")
+    lib.debugfs(img, ["mkdir /device/packages/services", "mkdir /device/packages/services/io.test.svc"],
+                write=True)
+    lib.gc("uninstall", {"app": "io.test.svc"}, dev=img, ok="unsupported")
+    svc = package("io.test.svc")
+    lib.gc("install", {"app": "io.test.svc", "src": write_pkg("svc.gzl", svc), "size": len(svc),
+                       "sha256": sha(svc)}, dev=img, ok="invalid")
+    lib.fsck(img)
+
+
+@test
+def test_no_space():
+    img = base_image("ns.img", size=8 * MiB)
+    import random
+    r = random.Random(5)
+    files = [dict(name="bin/run", data=b"r"), dict(name="blob", data=bytes(r.getrandbits(8) for _ in range(9 * MiB)), method=0)]
+    data = package("io.test.big", files=files)
+    p = write_pkg("big.gzl", data)
+    before = lib.sha256_file(img)
+    e = lib.gc("install", {"app": "io.test.big", "src": p, "size": len(data), "sha256": sha(data)},
+               dev=img, ok="no_space")
+    check(e["needed"] > e["free"], f"needed/free: {e}")
+    eq(lib.sha256_file(img), before, "unchanged")
+
+
+@test
+def test_info_bytes_and_stamp():
+    """info: each package's bytes; the manifest's mtime has nanoseconds."""
+    img = base_image("in.img")
+    data = package("io.test.info")
+    p = write_pkg("info.gzl", data)
+    args = {"app": "io.test.info", "src": p, "size": len(data), "sha256": sha(data)}
+    lib.gc("install", args, dev=img)
+    info = lib.gc("info", dev=img)
+    pk = [x for x in info["packages"] if x["id"] == "io.test.info"][0]
+    total = sum(len(f.get("data", b"")) for f in app_files()) + len(manifest("io.test.info")) + \
+        len(zip_manifest_sums(data))
+    eq(pk["bytes"], total, "bytes")
+    st = lib.debugfs(img, [f"stat /{APPS}/io.test.info/manifest.json"])
+    check(" mtime: 0x" in st and ":" in st, "mtime")
+    stamps = set()
+    for _ in range(3):
+        lib.gc("install", args, dev=img)
+        st = lib.debugfs(img, [f"stat /{APPS}/io.test.info/manifest.json"])
+        line = [l for l in st.splitlines() if l.strip().startswith("mtime:")][0]
+        stamps.add(line)
+    eq(len(stamps), 3, "every install has its own stamp")
+    lib.fsck(img)
+
+
+# ---- crash ----
+
+def ref_state(img, name):
+    """The card after e2fsck -p and the handheld's recovery: apps and origins."""
+    prefix = rdump(img, lib.path(name))
+    run_ref(prefix, ["list"])
+    run_ref(prefix, ["store", "updates"], check_rc=False)
+    tree = {k: v for k, v in host_tree(prefix).items()
+            if k.startswith(APPS + "/") and not k.startswith(f"{APPS}/.install-")}
+    left = [k for k in host_tree(prefix) if k.startswith(f"{APPS}/.")]
+    return tree, origins_bytes(prefix), left, os.path.exists(os.path.join(prefix, "device/store/pending.json"))
+
+
+def crash_run(base, request, name, limit=2000, stale_origin=False):
+    """Cuts the request before each of its writes. With stale_origin an
+    uninstall may leave its origin behind once the app is gone, as the
+    handheld's own Store::uninstall does when cut between the two."""
+    lib.fsck(base)
+    old = ref_state(base, name + "-old")
+    full = lib.path(name + "-full.img")
+    shutil.copy(base, full)
+    lib.gc(request[0], request[1], dev=full)
+    new = ref_state(full, name + "-new")
+    check(old[:2] != new[:2], "the request changes something")
+    counts = {"old": 0, "new": 0}
+    img = lib.path(name + "-cut.img")
+    for n in range(limit):
+        shutil.copy(base, img)
+        env = dict(os.environ, GIZLET_CARD_TEST_CRASH_AFTER=str(n))
+        p = subprocess.run([lib.BIN, "--device", img, request[0], json.dumps(request[1])],
+                           capture_output=True, env=env)
+        if p.returncode == 0:
+            return n, counts
+        eq(p.returncode, 99, f"cut {n}: {p.stdout!r} {p.stderr!r}")
+        rc, out = lib.fsck_preen(img)
+        check(rc in (0, 1), f"cut {n}: e2fsck -p exited {rc}:\n{out}")
+        lib.fsck(img)
+        state = ref_state(img, name + "-cut")
+        if state[:2] == old[:2]:
+            counts["old"] += 1
+        elif state[:2] == new[:2]:
+            counts["new"] += 1
+        elif stale_origin and state[0] == new[0] and state[1] == old[1]:
+            counts["stale"] = counts.get("stale", 0) + 1
+        else:
+            got, want = state[0], new[0] if any(k in state[0] for k in new[0] if k not in old[0]) else old[0]
+            raise Failure(f"cut {n}: neither the old nor the new state:\n{tree_diff(got, want)}\n"
+                          f"origins {state[1]!r}\nold {old[1]!r}\nnew {new[1]!r}")
+        check(not state[2] and not state[3], f"cut {n}: recovery left {state[2]} pending={state[3]}")
+    raise Failure("the request never finished")
+
+
+@skippable
+def test_crash_install():
+    """An update cut before every write: e2fsck -p, then the handheld's
+    recovery, leave exactly the old version or the new one."""
+    need_ref()
+    base = base_image("cr.img", size=32 * MiB)
+    files = [dict(name="bin/run", data=b"#!/bin/sh\n1\n"), dict(name="a/b.txt", data=b"b" * 9000),
+             dict(name="c", data=b"c" * 20000, mode=0o100755)]
+    v1 = package("io.test.crash", "1.0.0", files=files)
+    p1 = write_pkg("crash-1.gzl", v1)
+    lib.gc("install", {"app": "io.test.crash", "src": p1, "size": len(v1), "sha256": sha(v1),
+                       "origin": ORIGIN}, dev=base)
+    files2 = [dict(name="bin/run", data=b"#!/bin/sh\n2\n"), dict(name="a/b.txt", data=b"B" * 7000),
+              dict(name="d/e/f", data=b"f" * 5000)]
+    v2 = package("io.test.crash", "2.0.0", files=files2)
+    p2 = write_pkg("crash-2.gzl", v2)
+    n, counts = crash_run(base, ("install", {"app": "io.test.crash", "src": p2, "size": len(v2),
+                                             "sha256": sha(v2), "origin": dict(ORIGIN, channel="dev"),
+                                             "favorite": True}), "cr")
+    return f"{n} writes, cut before each: old {counts['old']}, new {counts['new']}"
+
+
+@skippable
+def test_crash_uninstall():
+    need_ref()
+    base = base_image("cu.img", size=32 * MiB)
+    files = [dict(name="bin/run", data=b"#!/bin/sh\n1\n"), dict(name="a/b/c.txt", data=b"b" * 9000)]
+    v1 = package("io.test.gone", "1.0.0", files=files)
+    p1 = write_pkg("gone.gzl", v1)
+    lib.gc("install", {"app": "io.test.gone", "src": p1, "size": len(v1), "sha256": sha(v1),
+                       "origin": ORIGIN}, dev=base)
+    n, counts = crash_run(base, ("uninstall", {"app": "io.test.gone"}), "cu", stale_origin=True)
+    return (f"{n} writes, cut before each: old {counts['old']}, new {counts['new']}, "
+            f"app gone with its origin left {counts.get('stale', 0)}")
+
+
+if __name__ == "__main__":
+    os.makedirs(lib.WORK, exist_ok=True)
+    sys.exit(lib.main())
