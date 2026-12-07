@@ -262,7 +262,11 @@ names that are not UTF-8 are skipped and counted; part files are ignored.
 - `names` defaults to `windows` on Windows and `macos` elsewhere.
 - `windows` replaces `\ : * ? " < > |` and control characters with `_`, and
   also trailing dots and spaces (which Windows drops) and makes reserved
-  device names usable (`CON.txt` becomes `CON_.txt`).
+  device names usable (`CON.txt` becomes `CON_.txt`): `CON`, `PRN`, `AUX`,
+  `NUL`, `CONIN$`, `CONOUT$`, and `COM` or `LPT` followed by a digit or a
+  superscript ¹, ² or ³, in any case, as the part before the first dot with
+  trailing spaces dropped (`con .txt` becomes `con _.txt`), the rule
+  gizlet/windows' `WindowsNames` has.
 - In both modes, two names in a folder that are the same to the computer
   (equal after the Windows replacement, Unicode case folding and NFC) are
   both copied: the later one in byte order gets ` (2)` before the
