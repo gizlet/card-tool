@@ -1,7 +1,7 @@
 /*
  * gizlet-card: command line and the serve loop.
  *
- *   gizlet-card [--device PATH | --fd N] [--offset BYTES] [--any-uuid] COMMAND [JSON]
+ *   gizlet-card [--device PATH | --fd N | --handle N] [--offset BYTES] [--any-uuid] COMMAND [JSON]
  *
  * Copyright (C) 2026 Gizlet contributors. GPL-2.0; see LICENSE.
  */
@@ -18,7 +18,7 @@
 #endif
 
 static const char usage[] =
-	"usage: gizlet-card [--device PATH | --fd N] [--offset BYTES] [--any-uuid] COMMAND [JSON]\n"
+	"usage: gizlet-card [--device PATH | --fd N | --handle N] [--offset BYTES] [--any-uuid] COMMAND [JSON]\n"
 	"       gizlet-card --version\n"
 	"\n"
 	"Reads and writes the ext4 data partition of a Gizlet OS card.\n"
@@ -248,6 +248,15 @@ static int run(int argc, char **argv)
 				return 2;
 			}
 			gc_opt.fd = (int) v;
+		} else if (!strcmp(a, "--handle") && i + 1 < argc) {
+			/* A HANDLE value; Windows keeps them below 2^32 and
+			 * multiples of 4. */
+			if (parse_number(argv[++i], &v) || !v || v > 0xffffffffLL ||
+			    (v & 3)) {
+				fputs(usage, stderr);
+				return 2;
+			}
+			gc_opt.handle = v;
 		} else if (!strcmp(a, "--offset") && i + 1 < argc) {
 			if (parse_number(argv[++i], &v)) {
 				fputs(usage, stderr);
@@ -270,7 +279,8 @@ static int run(int argc, char **argv)
 			command = a;
 		}
 	}
-	if (!command || (gc_opt.device && gc_opt.fd >= 0)) {
+	if (!command || (gc_opt.device != NULL) + (gc_opt.fd >= 0) +
+			(gc_opt.handle >= 0) > 1) {
 		fputs(usage, stderr);
 		return 2;
 	}

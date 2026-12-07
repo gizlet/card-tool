@@ -16,7 +16,7 @@
 #include "ext2fs/ext2fs.h"
 #include "cJSON.h"
 
-#define GC_VERSION "0.1.0"
+#define GC_VERSION "0.1.1"
 #define GC_DATA_UUID "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
 
 #if defined(__GNUC__)
@@ -65,6 +65,7 @@ int gc_utf8_valid(const char *s, size_t len);
 struct gc_options {
 	const char *device;
 	int fd;				/* -1 unless --fd */
+	long long handle;		/* -1 unless --handle (Windows) */
 	long long offset;
 	int has_offset;
 	int any_uuid;

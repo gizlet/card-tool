@@ -35,7 +35,7 @@ Partition 3 starts where MBR entry 3 says (LBA 688128 in today's images).
 ## Command line
 
 ```
-gizlet-card [--device PATH | --fd N] [--offset BYTES] [--any-uuid] COMMAND [JSON]
+gizlet-card [--device PATH | --fd N | --handle N] [--offset BYTES] [--any-uuid] COMMAND [JSON]
 gizlet-card --version
 ```
 
@@ -44,6 +44,14 @@ gizlet-card --version
   refused (a locked card, a read-only file).
 - `--fd N` (macOS and Linux): an inherited descriptor, open read/write or
   read-only; the macOS app gets it from `authopen`.
+- `--handle N` (Windows): an inherited handle, the decimal value of a
+  `HANDLE` to a disk or an image file, open read/write or read-only (which
+  the handle's granted access says). Gizlet.FlashHelper opens the card's
+  disk, checks that it is the card the user confirmed and passes that very
+  handle, so no path is opened again and a card swapped meanwhile is never
+  opened (nor its journal replayed). A handle that answers
+  `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` is a disk; anything else a file.
+  gizlet-card closes its copy when it exits; the parent's stays open.
 - `--offset BYTES`: where the ext4 filesystem starts in the device: partition
   3's start (`LBA × 512`) when given a whole disk, 0 for a partition or a
   filesystem image.
@@ -95,9 +103,9 @@ time. Every response and progress event is one JSON line on stdout:
 | `no_space` | not enough free space; nothing was written |
 | `interrupted` | the card's last desktop write was cut short (writes refused), or the operation was stopped by a signal |
 | `fs_errors` | the filesystem has errors (writes refused), or the check after writing failed |
-| `unsupported` | an unknown operation or ext4 feature, an external journal, `grow` in `serve`, `--fd` on Windows |
+| `unsupported` | an unknown operation or ext4 feature, an external journal, `grow` in `serve`, `--fd` on Windows, `--handle` elsewhere |
 | `checksum` | a host file's size or SHA-256 differs from the request, changed while it was copied, or read back wrong from the card |
-| `invalid` | malformed arguments, not a Gizlet data filesystem, a filesystem larger than its partition |
+| `invalid` | malformed arguments, not a Gizlet data filesystem, a filesystem larger than its partition, a `--handle` that is not an open file or disk |
 | `io` | a read or write failed |
 
 ### Paths
@@ -149,7 +157,9 @@ reserve (2% of the blocks, at most 4096).
  "info":{...} | null,
  "plan":{...} | null,
  "results":{...} | null,
- "inbox":[{"name":"plan.json","bytes":N}],
+ "inbox":[{"name":"plan.json","bytes":N},
+          {"name":"io.gizlet.hello-0.1.0-aarch64-unknown-linux-gnu-lite.gzl","bytes":N,
+           "unpacked_bytes":N,"unpacked_entries":N}],
  "profiles":[{"id":"0123456789abcdef","name":"Xiao Ming"}]}
 ```
 
@@ -161,7 +171,12 @@ reserve (2% of the blocks, at most 4096).
   `device/inbox/plan.json`, `device/inbox/results.json`, or `null` when
   missing or not JSON.
 - `inbox`: every entry of `device/inbox/` (directories with the total size
-  of their files).
+  of their files). A regular file named `*.gzl` (a handheld package, a zip)
+  also has `unpacked_bytes`, the sum of its entries' uncompressed sizes, and
+  `unpacked_entries`, how many entries (files and directories) it has, both
+  from its central directory (zip64 included), so the desktop can tell what
+  installing it takes without the package. They are left out when the file
+  is not a single-disk zip whose end record (and comment) closes the file.
 - `profiles`: directories of `profiles/` that hold a `profile.ini`, with the
   value of its `name = ...` line (`""` without one).
 - Package and profile directories whose names start with `.` (a handheld
@@ -386,7 +401,8 @@ interrupted writes (valid flag cleared, process killed mid-copy, a session
 cut before each write), errors in the superblock and corrupt bitmaps, no
 space, path escapes and symbolic links, large files, deep and wide trees,
 names (NFC, Windows names, case collisions, numbering), `--fd`, read-only
-devices, and `grow` from 128 MiB to 2 and 32 GiB.
+devices, packages' unpacked sizes (zip64, comments, broken zips), and `grow`
+from 128 MiB to 2 and 32 GiB.
 
 CI (`.github/workflows/ci.yml`): the Linux job builds, runs the suite with
 the released image and `GC_TEST_MOUNT=1`, cross-builds the Windows binary,
@@ -394,7 +410,8 @@ checks its imports and makes a card image; the macOS job builds the
 universal binary and runs the suite with it; the Windows job (windows-2025)
 runs `tests/windows_smoke.py` with the `.exe` on that image as a file
 (`--device FILE --offset`) and attached as a VHD (`\\.\PhysicalDriveN`,
-`grow` included); a last Linux job checks both resulting images with
+`grow` included), each also as an inherited `--handle`, read/write and
+read-only; a last Linux job checks both resulting images with
 `e2fsck -fn` and their contents.
 
 ## Releasing

@@ -1,6 +1,7 @@
 /*
- * gizlet-card: the card (an image file, a disk or a descriptor) and the
- * libext2fs io_manager that reads and writes the filesystem on it.
+ * gizlet-card: the card (an image file, a disk, a descriptor or an
+ * inherited Windows handle) and the libext2fs io_manager that reads and
+ * writes the filesystem on it.
  *
  * Raw disks (/dev/rdiskN, \\.\PhysicalDriveN) only accept transfers that
  * start and end on sector boundaries, so every transfer to a device goes
@@ -38,7 +39,7 @@ static struct {
 	int is_open;
 	int writable;
 #ifdef _WIN32
-	HANDLE h;
+	HANDLE h, event;
 #else
 	int fd;
 	int own_fd;
@@ -119,19 +120,38 @@ static int win_error_fail(DWORD e, const char *what)
 	return gc_fail(code, "%s: Windows error %lu", what, (unsigned long) e);
 }
 
-int disk_open(void)
-{
-	wchar_t *path;
-	LARGE_INTEGER size;
-	DWORD got;
+/* NtQueryObject's ObjectBasicInformation, from ntdll, which every process
+ * has loaded (looked up at run time, so the binary imports nothing more). */
+struct object_basic_information {
+	ULONG attributes;
+	ACCESS_MASK granted_access;
+	ULONG handle_count, pointer_count;
+	ULONG reserved[10];
+};
+typedef LONG (WINAPI *nt_query_object_fn)(HANDLE, int, void *, ULONG, ULONG *);
 
-	if (d.is_open)
-		return 0;
-	if (gc_opt.fd >= 0)
-		return gc_fail("unsupported", "--fd is not supported on Windows");
-	if (!gc_opt.device)
-		return gc_fail("invalid", "no --device given");
-	path = widen(gc_opt.device);
+/* Whether a handle was opened with write access. When Windows does not
+ * say, it counts as writable: a write then fails as on a locked card. */
+static int handle_grants_write(HANDLE h)
+{
+	HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+	nt_query_object_fn query = NULL;
+	struct object_basic_information info;
+	ULONG got = 0;
+
+	if (nt)
+		query = (nt_query_object_fn) (void (*)(void))
+			GetProcAddress(nt, "NtQueryObject");
+	if (!query || query(h, 0, &info, sizeof(info), &got) < 0)
+		return 1;
+	return (info.granted_access & (FILE_WRITE_DATA | GENERIC_WRITE)) != 0;
+}
+
+/* --device: the path, opened read/write, or read-only when that is refused. */
+static int open_path(int *is_disk)
+{
+	wchar_t *path = widen(gc_opt.device);
+
 	if (!path)
 		return gc_fail("invalid", "the device path is not UTF-8");
 	d.h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
@@ -149,9 +169,61 @@ int disk_open(void)
 	free(path);
 	if (d.h == INVALID_HANDLE_VALUE)
 		return win_error_fail(GetLastError(), gc_opt.device);
+	*is_disk = GetFileType(d.h) == FILE_TYPE_DISK &&
+		   !strncmp(gc_opt.device, "\\\\.\\", 4);
+	return 0;
+}
+
+/*
+ * --handle: a handle the parent opened, checked and let this process
+ * inherit, so the disk is the one it checked and no path is opened again.
+ * A disk is what answers IOCTL_DISK_GET_DRIVE_GEOMETRY_EX; anything else
+ * of FILE_TYPE_DISK is a file.
+ */
+static int open_handle(int *is_disk)
+{
+	DISK_GEOMETRY_EX geo;
+	DWORD flags, got;
+
+	d.h = (HANDLE) (intptr_t) gc_opt.handle;
+	if (!GetHandleInformation(d.h, &flags) ||
+	    GetFileType(d.h) != FILE_TYPE_DISK) {
+		d.h = INVALID_HANDLE_VALUE;
+		return gc_fail("invalid", "--handle %lld is not an open file or disk",
+			       gc_opt.handle);
+	}
+	d.writable = handle_grants_write(d.h);
+	*is_disk = DeviceIoControl(d.h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, NULL,
+				   0, &geo, sizeof(geo), &got, NULL) != 0;
+	return 0;
+}
+
+int disk_open(void)
+{
+	LARGE_INTEGER size;
+	DWORD got;
+	int is_disk = 0;
+
+	if (d.is_open)
+		return 0;
+	if (gc_opt.fd >= 0)
+		return gc_fail("unsupported", "--fd is not supported on Windows");
+	if (gc_opt.handle >= 0) {
+		if (open_handle(&is_disk))
+			return -1;
+	} else {
+		if (!gc_opt.device)
+			return gc_fail("invalid", "no --device or --handle given");
+		if (open_path(&is_disk))
+			return -1;
+	}
+	/* Signalled at the end of each transfer, which also covers a handle
+	 * opened for overlapped I/O. */
+	d.event = CreateEventW(NULL, TRUE, FALSE, NULL);
+	if (!d.event)
+		return win_error_fail(GetLastError(), "CreateEvent");
 	d.align = 1;
-	if (GetFileType(d.h) == FILE_TYPE_DISK &&
-	    !strncmp(gc_opt.device, "\\\\.\\", 4)) {
+	if (is_disk) {
 		DISK_GEOMETRY_EX geo;
 		GET_LENGTH_INFORMATION len;
 
@@ -172,7 +244,8 @@ int disk_open(void)
 			d.writable = 0;
 	} else {
 		if (!GetFileSizeEx(d.h, &size))
-			return win_error_fail(GetLastError(), gc_opt.device);
+			return win_error_fail(GetLastError(), gc_opt.device ?
+					      gc_opt.device : "--handle");
 		d.size = size.QuadPart;
 	}
 	d.bounce = alloc_bounce();
@@ -192,8 +265,12 @@ static errcode_t raw_io(int write, long long pos, void *buf, size_t len)
 		memset(&ov, 0, sizeof(ov));
 		ov.Offset = (DWORD) pos;
 		ov.OffsetHigh = (DWORD) ((unsigned long long) pos >> 32);
+		ov.hEvent = d.event;
+		ResetEvent(d.event);
 		ok = write ? WriteFile(d.h, buf, n, &done, &ov)
 			   : ReadFile(d.h, buf, n, &done, &ov);
+		if (!ok && GetLastError() == ERROR_IO_PENDING)
+			ok = GetOverlappedResult(d.h, &ov, &done, TRUE);
 		if (!ok) {
 			DWORD e = GetLastError();
 
@@ -224,6 +301,7 @@ void disk_close(void)
 	if (!d.is_open)
 		return;
 	CloseHandle(d.h);
+	CloseHandle(d.event);
 	VirtualFree(d.bounce, 0, MEM_RELEASE);
 	d.is_open = 0;
 }
@@ -237,6 +315,8 @@ int disk_open(void)
 
 	if (d.is_open)
 		return 0;
+	if (gc_opt.handle >= 0)
+		return gc_fail("unsupported", "--handle is only supported on Windows");
 	if (gc_opt.fd >= 0) {
 		d.fd = gc_opt.fd;
 		d.own_fd = 0;
