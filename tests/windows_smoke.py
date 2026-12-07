@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import zipfile
 
 PROFILE = "0123456789abcdef"
 HOME = f"profiles/{PROFILE}/home"
@@ -87,6 +88,81 @@ def write_random(path, size):
     return sha256(path)
 
 
+def write_package(path, size):
+    """A stored zip (a handheld package as far as info can tell) of `size` bytes or a little more."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("manifest.json", b"{}")
+        z.writestr("bin/", b"")
+        z.writestr("bin/data", os.urandom(size))
+    return sha256(path), size + 2
+
+
+def open_handle(device, write):
+    """The device opened as Gizlet.FlashHelper opens a card, inheritable."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    disk = device.startswith("\\\\.\\")
+    # FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH for a disk, as the helper; FILE_ATTRIBUTE_NORMAL else.
+    flags = 0x20000000 | 0x80000000 if disk else 0x80
+    access = 0x80000000 | (0x40000000 if write else 0)
+    h = k32.CreateFileW(device, access, 3, None, 3, flags, None)
+    if not h or h == wintypes.HANDLE(-1).value:
+        fail(f"CreateFileW {device}: error {ctypes.get_last_error()}")
+    if not k32.SetHandleInformation(h, 1, 1):
+        fail(f"SetHandleInformation: error {ctypes.get_last_error()}")
+    return h, lambda: k32.CloseHandle(h)
+
+
+def run_handle(exe, handle, offset, op, args=None):
+    """gizlet-card given an inherited handle (only that one: handle_list)."""
+    cmd = [exe, "--handle", str(handle), "--offset", str(offset), op] + \
+        ([json.dumps(args)] if args is not None else [])
+    si = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+    p = subprocess.run(cmd, capture_output=True, startupinfo=si)
+    lines = p.stdout.decode("utf-8").splitlines()
+    if len(lines) != 1:
+        fail(f"--handle {op}: {p.stdout!r} {p.stderr!r}")
+    r = json.loads(lines[0])
+    print(f"--handle {op}: {json.dumps(r, ensure_ascii=False)[:300]}", flush=True)
+    return r
+
+
+def handle_tests(card, work, summary):
+    """--handle: the card as an inherited handle, read/write and read-only."""
+    src = os.path.join(work, "handle", "via-handle.txt")
+    digest = write_random(src, 4097)
+    h, close = open_handle(card.device, write=True)
+    try:
+        r = run_handle(card.exe, h, card.offset, "open")
+        expect(r["ok"] and (r["result"]["state"], r["result"]["writable"]) == ("clean", True), f"--handle open: {r}")
+        r = run_handle(card.exe, h, card.offset, "put", {"src": src, "path": HOME})
+        expect(r["ok"] and r["result"]["files"] == 1, f"--handle put: {r}")
+        # The handle stays the parent's: a second process uses it again.
+        r = run_handle(card.exe, h, card.offset, "check")
+        expect(r["ok"] and r["result"]["ok"] is True, f"--handle check: {r}")
+    finally:
+        close()
+    summary["files"][f"{HOME}/via-handle.txt"] = digest
+    h, close = open_handle(card.device, write=False)
+    try:
+        r = run_handle(card.exe, h, card.offset, "open")
+        expect(r["ok"] and r["result"]["writable"] is False, f"--handle read-only open: {r}")
+        r = run_handle(card.exe, h, card.offset, "rm", {"path": HOME + "/via-handle.txt"})
+        expect(not r["ok"] and r["error"]["code"] == "forbidden", f"--handle read-only rm: {r}")
+    finally:
+        close()
+    p = subprocess.run([card.exe, "--handle", str(0x7ffffffc), "open"], capture_output=True)
+    r = json.loads(p.stdout)
+    expect(not r["ok"] and r["error"]["code"] == "invalid", f"--handle not inherited: {r}")
+
+
 def main():
     # The Windows console's code page cannot print the Chinese names.
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -121,8 +197,8 @@ def main():
     pkg_dir = os.path.join(work, "packages")
     name = "io.gizlet.hello-0.1.0-aarch64-unknown-linux-gnu-lite.gzl"
     pkg = os.path.join(pkg_dir, name)
-    size = 6 * 1024 * 1024 + 123
-    digest = write_random(pkg, size)
+    digest, unpacked = write_package(pkg, 6 * 1024 * 1024 + 123)
+    size = os.path.getsize(pkg)
     sysdir = os.path.join(pkg_dir, "system-v0.5.1")
     sys_files = {"manifest.json": 1000, "manifest.json.sig": 64,
                  "runtime/gizlet-runtime-1.sqfs": 200000,
@@ -147,6 +223,9 @@ def main():
     expect(progress and all(p["progress"]["done"] <= p["progress"]["total"] for p in progress),
            "stage progress")
     expect(results[2]["plan"] == plan, "info shows the staged plan")
+    staged = [e for e in results[2]["inbox"] if e["name"] == name]
+    expect(staged and (staged[0].get("unpacked_bytes"), staged[0].get("unpacked_entries")) == (unpacked, 3),
+           f"info: the package's unpacked size: {staged}")
     expect(results[3]["check"]["ok"] is True, f"close: {results[3]}")
     summary["files"][f"device/inbox/{name}"] = digest
     summary["plan"] = plan
@@ -204,6 +283,8 @@ def main():
     expect(r["check"]["ok"] is True, f"close: {r}")
     r = card.run("open")
     expect((r["state"], r["writable"]) == ("clean", True), f"reopen: {r}")
+    if sys.platform == "win32":
+        handle_tests(card, work, summary)
     with open(a.summary, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=1)
     print("windows smoke test passed", flush=True)

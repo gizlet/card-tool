@@ -215,10 +215,106 @@ def test_info():
         ("results.json", len(files["results.json"])), ("system-v0.5.1", 5000)])
     eq(r["profiles"], [{"id": PROFILE, "name": "Xiao Ming"}, {"id": second, "name": "Xiao Hong"}])
     eq(r["free_bytes"], gc("open", dev=img)["free_bytes"])
+    # Not a zip: no unpacked size.
+    pkg = [e for e in r["inbox"] if e["name"].endswith(".gzl")][0]
+    eq(sorted(pkg), ["bytes", "name"])
     # Without device/store, info.json and the inbox.
     r = gc("info", dev=base_fs())
     eq((r["packages"], r["origins"], r["info"], r["plan"], r["results"], r["inbox"]),
        ([], {}, None, None, None, []))
+
+
+def zip_bytes(entries, zip64=False, comment=b""):
+    """A stored zip whose central directory claims `entries` [(name, size)],
+    with zip64 extra fields and end records when zip64, so sizes past 4 GiB
+    need no such file. Local data is a few bytes: info reads only the
+    central directory."""
+    body, cd = bytearray(), bytearray()
+    for name, size in entries:
+        n = name.encode()
+        off = len(body)
+        body += struct.pack("<IHHHHHIIIHH", 0x04034b50, 20, 0, 0, 0, 0, 0, 0, 0, len(n), 0) + n
+        if zip64:
+            extra = struct.pack("<HHQQQ", 1, 24, size, 0, off)
+            sizes, offset = (0, 0xFFFFFFFF), 0xFFFFFFFF
+        else:
+            extra, sizes, offset = b"", (0, size), off
+        cd += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014b50, 0x31E, 20, 0, 0, 0, 0, 0,
+                          sizes[0], sizes[1], len(n), len(extra), 0, 0, 0, 0, offset) + n + extra
+    cd_off = len(body)
+    out = body + cd
+    count, cd_size = len(entries), len(cd)
+    if zip64:
+        z64 = len(out)
+        out += struct.pack("<IQHHIIQQQQ", 0x06064b50, 44, 45, 45, 0, 0, count, count, cd_size, cd_off)
+        out += struct.pack("<IIQI", 0x07064b50, 0, z64, 1)
+        count, cd_size, cd_off = 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF
+    out += struct.pack("<IHHHHIIH", 0x06054b50, 0, 0, count, count, cd_size, cd_off,
+                       len(comment)) + comment
+    return bytes(out)
+
+
+@test
+def test_info_unpacked():
+    """info: an inbox package's unpacked size from its zip central directory."""
+    import zipfile
+    img = base_fs()
+    d = fresh_dir("info-unpacked")
+    real = os.path.join(d, "real.gzl")
+    manifest = json.dumps({"id": "io.gizlet.a"}).encode()
+    with zipfile.ZipFile(real, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("manifest.json", manifest)
+        z.writestr("bin/", b"")
+        z.writestr("bin/a", os.urandom(70000))
+        z.writestr("data/b.txt", b"b" * 300000)
+        # A comment that looks like an end record (which fools Python's zipfile).
+        z.comment = b"PK\x05\x06 not an end record"
+    want = (len(manifest) + 70000 + 300000, 4)
+    big = [("bin/", 0), ("big.bin", 5 << 30), ("small", 123)]
+    # The locator names something that is not a zip64 end record.
+    bad64 = bytearray(zip_bytes(big, zip64=True))
+    bad64[-(56 + 20 + 22)] ^= 0xFF
+    made = {
+        "a-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": open(real, "rb").read(),
+        "b-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": zip_bytes(big, zip64=True),
+        "c-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": zip_bytes(big[2:], comment=b"c" * 1000),
+        "d-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": zip_bytes([]),
+        "cut-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": open(real, "rb").read()[:-5],
+        "tail-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": open(real, "rb").read() + b"\0",
+        "bad64-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": bad64,
+        "notes.zip": open(real, "rb").read(),
+    }
+    cmds = ["mkdir /device/inbox", "mkdir /device/inbox/dir.gzl"]
+    for name, data in made.items():
+        with open(os.path.join(d, name), "wb") as f:
+            f.write(data)
+        cmds.append(f"write {d}/{name} /device/inbox/{name}")
+    debugfs(img, cmds, write=True)
+    inbox = {e["name"]: e for e in gc("info", dev=img)["inbox"]}
+    got = {n: (e.get("unpacked_bytes"), e.get("unpacked_entries")) for n, e in inbox.items()}
+    eq(got, {
+        "a-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": want,
+        "b-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": ((5 << 30) + 123, 3),
+        "c-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": (123, 1),
+        "d-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": (0, 0),
+        "cut-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": (None, None),
+        "tail-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": (None, None),
+        "bad64-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": (None, None),
+        "notes.zip": (None, None),
+        "dir.gzl": (None, None),
+    })
+    eq(inbox["a-1.0.0-aarch64-unknown-linux-gnu-lite.gzl"]["bytes"], os.path.getsize(real))
+    # A package stage wrote reads the same, in serve too.
+    staged = {"name": "e-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", "src": real,
+              "size": os.path.getsize(real), "sha256": sha256_file(real)}
+    s = Serve(img)
+    s.request("stage", plan=plan_for([staged]), files=[staged], dirs=[])
+    r, _ = s.request("info")
+    eq([(e["name"], e.get("unpacked_bytes"), e.get("unpacked_entries")) for e in r["inbox"]
+        if e["name"].endswith(".gzl")], [(staged["name"], want[0], want[1])])
+    s.request("close")
+    eq(s.finish(), 0)
+    fsck(img)
 
 
 # ---------------------------------------------------------------- stage
@@ -977,6 +1073,19 @@ def test_fd():
         os.close(fd)
 
 
+@test
+def test_handle_arguments():
+    """--handle takes a Windows handle value; elsewhere it is unsupported."""
+    img = base_fs()
+    for args in (["--handle", "0"], ["--handle", "6"], ["--handle", "-4"], ["--handle", "x"],
+                 ["--handle", str(1 << 32)], ["--handle", "4", "--device", img],
+                 ["--handle", "4", "--fd", "3"], ["--handle"]):
+        p = subprocess.run([BIN] + args + ["open"], capture_output=True)
+        eq(p.returncode, 2, f"{args}: {p.stdout!r} {p.stderr!r}")
+    if os.name != "nt":
+        gc("open", extra=["--handle", "4"], ok="unsupported")
+
+
 # ---------------------------------------------------------------- serve
 
 @test
@@ -1014,7 +1123,9 @@ def test_serve_protocol():
     p = run([BIN, "--device", img, "ls", "not json"], check_rc=False)
     eq(p.returncode, 1)
     eq(json.loads(p.stdout)["error"]["code"], "invalid")
-    eq(run([BIN, "--version"]).stdout.decode().strip(), "gizlet-card 0.1.0")
+    gc_h = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "gc.h")
+    version = [l.split('"')[1] for l in open(gc_h) if l.startswith("#define GC_VERSION ")][0]
+    eq(run([BIN, "--version"]).stdout.decode().strip(), f"gizlet-card {version}")
 
 
 # ---------------------------------------------------------------- grow

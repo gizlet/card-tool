@@ -17,7 +17,7 @@
 #endif
 
 struct gc_error gc_err;
-struct gc_options gc_opt = { NULL, -1, 0, 0, 0 };
+struct gc_options gc_opt = { NULL, -1, -1, 0, 0, 0 };
 volatile int gc_stop_requested;
 
 void gc_clear_error(void)
