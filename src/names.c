@@ -42,28 +42,37 @@ int names_valid_component(const char *s)
 	return strchr(s, '/') == NULL;
 }
 
+/*
+ * The device names Windows keeps in every folder, the rule gizlet/windows'
+ * WindowsNames has: CON, PRN, AUX, NUL, CONIN$, CONOUT$, and COM or LPT
+ * followed by a digit or a superscript 1, 2 or 3 (COM0, COM¹), in any
+ * case, as the part before the first dot with trailing spaces dropped
+ * ("con .txt").
+ */
 static int reserved_windows(const char *s)
 {
-	static const char *const names[] = { "CON", "PRN", "AUX", "NUL" };
+	static const char *const names[] = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" };
 	size_t n = strcspn(s, ".");
-	char base[8];
+	unsigned char base[8];
 	size_t i;
 
-	/* Windows also ignores trailing spaces before the extension. */
 	while (n > 0 && s[n - 1] == ' ')
 		n--;
-	if (n < 3 || n > 4)
+	if (n < 3 || n > 7)
 		return 0;
 	for (i = 0; i < n; i++)
-		base[i] = (char) (s[i] >= 'a' && s[i] <= 'z' ? s[i] - 32 : s[i]);
+		base[i] = (unsigned char) (s[i] >= 'a' && s[i] <= 'z' ? s[i] - 32 : s[i]);
 	base[n] = 0;
-	for (i = 0; i < 4; i++)
-		if (!strcmp(base, names[i]))
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+		if (!strcmp((const char *) base, names[i]))
 			return 1;
-	if (n == 4 && (!strncmp(base, "COM", 3) || !strncmp(base, "LPT", 3)) &&
-	    base[3] >= '0' && base[3] <= '9')
-		return 1;
-	return 0;
+	if (memcmp(base, "COM", 3) && memcmp(base, "LPT", 3))
+		return 0;
+	if (n == 4)
+		return base[3] >= '0' && base[3] <= '9';
+	/* U+00B9, U+00B2, U+00B3 in UTF-8. */
+	return n == 5 && base[3] == 0xc2 &&
+	       (base[4] == 0xb9 || base[4] == 0xb2 || base[4] == 0xb3);
 }
 
 char *names_windows(const char *s)

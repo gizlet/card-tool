@@ -263,6 +263,15 @@ def main():
     got = {n: open(os.path.join(out, n), "rb").read() for n in os.listdir(out)}
     expect(got == {"12_30 note.txt": b"half past twelve\n", "A.txt": b"upper A\n",
                    "a (2).txt": b"lower a\n"}, f"get Case: {sorted(got)}")
+    out = os.path.join(work, "out-devices")
+    args = {"path": HOME + "/Devices", "dest": out}
+    if sys.platform != "win32":
+        args["names"] = "windows"
+    r = card.run("get", args)
+    expect((r["files"], r["skipped"]) == (3, 0), f"get Devices: {r}")
+    got = sorted(os.listdir(out))
+    expect(got == sorted(["CONIN$_", "COM¹_.txt", "con _.txt"]), f"get Devices: {got}")
+    expect(all(open(os.path.join(out, n), "rb").read() == b"upper A\n" for n in got), "get Devices: contents")
     out = os.path.join(work, "out-photos")
     r = card.run("get", {"path": HOME + "/照片", "dest": out, "names": "windows"})
     expect(r["files"] == 3, f"get photos: {r}")

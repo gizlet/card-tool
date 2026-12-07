@@ -620,7 +620,8 @@ def test_get_names():
     img = base_fs()
     src = fresh_dir("names-src")
     names = ["12:30 录音.mp3", "a.txt", 'q?"<>|*.txt', "CON.txt", "trail.", "back\\slash",
-             "a (2).txt"]
+             "a (2).txt", "CONIN$", "conout$.log", "COM¹.txt", "com0", "LPT³", "con .txt",
+             "COM10.txt", "CONINX.txt", "lpt¹x"]
     made = []
     for n in names:
         try:
@@ -645,7 +646,11 @@ def test_get_names():
     got = {n: open(os.path.join(win, n)).read() for n in os.listdir(win)}
     expect = {"12_30 录音.mp3": "12:30 录音.mp3", "q______.txt": 'q?"<>|*.txt',
               "CON_.txt": "CON.txt", "trail_": "trail.", "back_slash": "back\\slash",
-              "A.txt": "A.txt", "a (3).txt": "a.txt", "a (2).txt": "a (2).txt"}
+              "A.txt": "A.txt", "a (3).txt": "a.txt", "a (2).txt": "a (2).txt",
+              # Every device name Windows keeps, as gizlet/windows' WindowsNames.
+              "CONIN$_": "CONIN$", "conout$_.log": "conout$.log", "COM¹_.txt": "COM¹.txt",
+              "com0_": "com0", "LPT³_": "LPT³", "con _.txt": "con .txt",
+              "COM10.txt": "COM10.txt", "CONINX.txt": "CONINX.txt", "lpt¹x": "lpt¹x"}
     expect = {k: v for k, v in expect.items() if v in made or v == "A.txt"}
     if not (os.path.exists(os.path.join(win, "A.txt")) and os.path.exists(os.path.join(win, "a.txt"))):
         # A case-insensitive computer: compare without case.
