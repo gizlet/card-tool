@@ -29,8 +29,11 @@ MBR with 512-byte sectors. Partition 1 is the FAT16 boot partition
 filesystem `GIZLETDATA` (UUID `cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f`, 4 KiB
 blocks, `meta_bg` without `resize_inode`, `metadata_csum`, journal).
 Partition 3 starts where MBR entry 3 says (LBA 688128 in today's images).
-`gizlet-card` writes only two places in it: `device/inbox/` (`stage`) and
-`profiles/<id>/home/` (`put`, `rm`); the rest it reads or leaves alone.
+`gizlet-card` writes only these places in it: `device/inbox/` (`stage`),
+`profiles/<id>/home/` (`put`, `rm`), and for `install` and `uninstall`
+`device/packages/apps/`, `device/store/origins.json` and `pending.json`,
+and the stars files (`profiles/<id>/launcher/inbox-stars`,
+`device/inbox-stars`); the rest it reads or leaves alone.
 
 ## Command line
 
@@ -78,9 +81,12 @@ time. Every response and progress event is one JSON line on stdout:
 ```
 
 - `id` is echoed as given (any JSON value); a request that is not a JSON
-  object gets a response with `"id":null`.
-- Progress events come only in `serve`, from `stage`, `get` and `put`, at
-  most four a second plus one at the end; `done` never exceeds `total`.
+  object gets a response with `"id":null`. The operation's arguments are
+  the request's other members, so no operation takes an argument named
+  `id` (`install` and `uninstall` take the app's ID as `app`).
+- Progress events come only in `serve`, from `stage`, `install`, `get` and
+  `put`, at most four a second plus one at the end; `done` never exceeds
+  `total`.
 - `serve` ends after a successful `close`, or at the end of input, which
   closes the filesystem the same way (a failure is reported on stderr and
   the exit status is 1).
@@ -103,9 +109,12 @@ time. Every response and progress event is one JSON line on stdout:
 | `no_space` | not enough free space; nothing was written |
 | `interrupted` | the card's last desktop write was cut short (writes refused), or the operation was stopped by a signal |
 | `fs_errors` | the filesystem has errors (writes refused), or the check after writing failed |
-| `unsupported` | an unknown operation or ext4 feature, an external journal, `grow` in `serve`, `--fd` on Windows, `--handle` elsewhere |
-| `checksum` | a host file's size or SHA-256 differs from the request, changed while it was copied, or read back wrong from the card |
-| `invalid` | malformed arguments, not a Gizlet data filesystem, a filesystem larger than its partition, a `--handle` that is not an open file or disk |
+| `unsupported` | an unknown operation or ext4 feature, an external journal, `grow` in `serve`, `--fd` on Windows, `--handle` elsewhere, a service for `install` or `uninstall`, a directory block too full to rename in one write |
+| `checksum` | a host file's size or SHA-256 differs from the request, changed while it was copied, or read back wrong from the card; a package file that does not inflate to its size or match `CHECKSUMS` |
+| `target` | `install`: the package is built for a target the card's handheld does not run, or is a dynamically linked musl program |
+| `tier` | `install`: a `full`-tier package for a `lite` card |
+| `origin` | `install`: the installed app comes from another repository, or from a file |
+| `invalid` | malformed arguments, not a Gizlet data filesystem, a filesystem larger than its partition, a `--handle` that is not an open file or disk; a package the handheld refuses (its zip or manifest), or one that holds another app |
 | `io` | a read or write failed |
 
 ### Paths
@@ -152,7 +161,7 @@ reserve (2% of the blocks, at most 4096).
 
 ```json
 {"free_bytes":N,
- "packages":[{"kind":"app","id":"io.gizlet.hello","manifest":{...}}],
+ "packages":[{"kind":"app","id":"io.gizlet.hello","manifest":{...},"bytes":N}],
  "origins":{...},
  "info":{...} | null,
  "plan":{...} | null,
@@ -160,12 +169,14 @@ reserve (2% of the blocks, at most 4096).
  "inbox":[{"name":"plan.json","bytes":N},
           {"name":"io.gizlet.hello-0.1.0-aarch64-unknown-linux-gnu-lite.gzl","bytes":N,
            "unpacked_bytes":N,"unpacked_entries":N}],
- "profiles":[{"id":"0123456789abcdef","name":"Xiao Ming"}]}
+ "profiles":[{"id":"0123456789abcdef","name":"Xiao Ming"}],
+ "boot_profile":"0123456789abcdef" | null}
 ```
 
 - `packages`: every `device/packages/apps/<id>/` and
   `device/packages/services/<id>/` directory whose `manifest.json` parses as
-  a JSON object, in name order, apps first; `manifest` is that file as is.
+  a JSON object, in name order, apps first; `manifest` is that file as is;
+  `bytes` the size of every file in the folder (what uninstalling frees).
 - `origins`: `device/store/origins.json`, or `{}`.
 - `info`, `plan`, `results`: `device/info.json`,
   `device/inbox/plan.json`, `device/inbox/results.json`, or `null` when
@@ -179,6 +190,11 @@ reserve (2% of the blocks, at most 4096).
   is not a single-disk zip whose end record (and comment) closes the file.
 - `profiles`: directories of `profiles/` that hold a `profile.ini`, with the
   value of its `name = ...` line (`""` without one).
+- `boot_profile`: the profile the handheld mounts at its next start, which
+  `install`'s `favorite` stars on: the one `device/boot-profile` names
+  (read whole and trimmed; 16 lowercase hex digits, with a
+  `profiles/<id>/profile.ini`), else the oldest by `profile.ini`'s
+  `created` (ties by ID); `null` with no profile.
 - Package and profile directories whose names start with `.` (a handheld
   install or profile creation in progress) are left out.
 
@@ -225,6 +241,124 @@ Everything it creates is owned by root:root, files 0600, directories 0700.
 Result: `{"written":N,"verified":true}`, `written` being the bytes copied
 (kept entries count 0).
 Progress covers hashing, copying and reading back.
+
+### `install`
+
+```json
+{"app": "io.gizlet.hello",
+ "src": "/host/io.gizlet.hello-1.0.0-aarch64-unknown-linux-gnu-lite.gzl",
+ "size": N, "sha256": "<64 hex digits>",
+ "origin": {"repo": "github.com/gizlet/hello", "repository_id": N, "channel": "stable"},
+ "favorite": true}
+```
+
+Installs or updates an app on the card, as the handheld's own installer
+does it: gizlet/os v0.5.1 `gizlet inbox apply`, which runs
+`Store::install_local` and `Library::install_as` (`launcher/src/inbox.rs`,
+`store.rs`, `apps.rs`). It writes the same files through the same
+intermediate names, so if the write is cut short, the handheld's own
+recovery finishes it at the next start: the app is then exactly the old
+version or the new one, with the matching origin.
+
+- `app`: the app's ID. (Not `id`: in `serve` the request's `id` is its
+  number.)
+- `src`: the package on the computer; or `inbox` instead: the name of a
+  package already in `device/inbox/`, which stays there (the next `stage`
+  drops it from the plan).
+- `size`, `sha256`: the package's (hex in either case; the origin records
+  it in lower case).
+- `origin`: the Store repository it comes from (`channel` `stable` or
+  `dev`), or `null` (or left out) for a package from a file.
+- `favorite`: star it on Home (left out: `false`).
+
+Result: `{"id":"io.gizlet.hello","version":"1.0.0","files":N,"bytes":N,"replaced":"0.9.0"|null,"starred":bool}`:
+the files unpacked and their bytes, the version it replaced (`null` when
+none was installed, or the installed one did not load), and whether it is
+starred. Progress covers hashing the package, checking its files and
+writing them.
+
+Every check runs before the first write; a refused install writes nothing.
+
+1. The package's size and SHA-256 (`checksum`; `not_found` when it is
+   missing).
+2. The zip, as `apps.rs` `entries` reads it (`invalid`): no split archive or
+   ZIP64; at most 20 000 entries and a 16 MiB central directory; no
+   encrypted entry (flags `0x41`); names UTF-8 with flag `0x800`, else
+   ASCII; no Unicode Path extra field (`0x7075`); no empty, `/`-leading,
+   `.` or `..` part, `\`, `:` or NUL in a name; Unix modes (when
+   version-made-by's high byte is 3) only of files and folders, never
+   setuid or setgid; methods 0 or 8 for files; no two names the same under
+   Rust's `to_lowercase`; no file that is also a folder (ASCII case
+   ignored); at most 8 GiB unpacked; a `manifest.json` of at most 64 KiB
+   and a `CHECKSUMS` of at most 4 MiB.
+3. `manifest.json`, as `Manifest::parse` reads it (serde_json): its `id` is
+   `app` (`invalid`); a service is `unsupported` (services still go through
+   the inbox); its `target` must run on the card (`target`): the first of
+   `device/info.json`'s `targets`, `aarch64-unknown-linux-gnu` without one,
+   or a static musl build for the same CPU; tier `full` needs a `full` card
+   (`tier`; `device/info.json`'s `tier`, `lite` without one).
+4. Every file, inflated and hashed as unpacking would: each local header
+   names its entry (`invalid`), each file inflates to exactly its size
+   (`checksum`), and `CHECKSUMS` (`<hex>  <path>` lines, every file but
+   itself listed once) matches them (`checksum`); the manifest's entry
+   file exists (`invalid`); a musl entry with a program interpreter is
+   refused (`target`).
+5. Not installed as a service, in `device/packages/services/` (`invalid`).
+6. With `origin`: an installed version (one whose manifest loads) must come
+   from the same `repo`, and the same `repository_id` when one is recorded;
+   one installed from a file, with no origin, is not replaced (`origin`).
+7. Space for every file and folder unpacked, with the old version still
+   there (`no_space`).
+8. Room, in the directory blocks involved, for the renames below to be one
+   block write each (`unsupported`; only a nearly full block refuses).
+
+Then, with the valid flag cleared:
+
+1. Recovery, as `Library::recover` does it for `device/packages/apps/`
+   (`.install-*` and `.remove-*` deleted; `.old-<id>` deleted beside
+   `<id>`, else renamed back) and as `Store::recover` does it for
+   `device/store/pending.json` (the origin it names recorded if that app's
+   install stamp changed, then the file deleted). Services are left to the
+   handheld.
+2. `device/store/pending.json`: `{"id","origin","before"}`, the origin the
+   app takes once installed and the install stamp of the version installed
+   now (`"<secs>.<nanos>"`, its `manifest.json`'s mtime), or `null`.
+3. The package unpacked into `device/packages/apps/.install-gizlet-card`,
+   each file's SHA-256 checked again as it is written (`checksum`, and the
+   folder deleted).
+4. `<id>` renamed to `.old-<id>`, the staging folder renamed to `<id>`,
+   `.old-<id>` deleted.
+5. `device/store/origins.json`: `<id>`'s origin set (`repo`, the previous
+   origin's `category` and unknown fields when the repository is the same,
+   `repository_id`, `version`, `tag` `v<version>`, `sha256`, `channel`), or
+   removed for a package from a file; written only when it has or had one.
+   Then `pending.json` deleted.
+6. With `favorite`, `<id>` added once to `inbox-stars` in
+   `profiles/<p>/launcher/`, `<p>` being `boot_profile` (see `info`), or
+   in `device/` when the card has no profile.
+
+Folders are created 0700, files 0755 when the zip's mode has an execute
+bit (the manifest's entry always) and 0644 otherwise, and `origins.json`,
+`pending.json` and `inbox-stars` 0600, all root's: what the launcher's
+installer leaves under the handheld's `umask 077`. JSON is written as
+serde_json writes it (`origins.json` pretty-printed, sorted by ID, each
+origin's fields in order then unknown ones sorted; `pending.json`
+compact), and the files above are replaced as the launcher's
+`write_atomic` replaces them (`<stem>.<pid>.tmp`, then renamed over).
+Times are the current time to the nanosecond; the new `manifest.json`'s
+mtime, the install stamp, is moved forward by 1 ns if it would equal the
+old one's.
+
+### `uninstall`
+
+`{"app":"io.gizlet.hello"}` → `{"removed":true}`, or `{"removed":false}`
+when it is not installed (nothing written). A service is `unsupported`;
+an app whose manifest does not load is `invalid` (the handheld's
+`gizlet uninstall` cannot remove it either). After the recovery above, the
+app's folder is renamed to `.remove-<id>-gizlet-card`, `origins.json` is
+written without `<id>` (created as `{}` when missing), and the folder is
+deleted. The data each profile keeps for the app
+(`profiles/*/apps/<id>/`) stays, as on the handheld.
 
 ### `check`
 
@@ -342,6 +476,17 @@ and the filesystem's blocks afterwards). The tests compare the result with
   `tests/test_card.py`'s `test_crash_anywhere` stops a session before each
   of its writes and checks exactly that, and that `plan.json` is the old
   plan, the complete new plan, or absent.
+- A directory is renamed by rewriting the one block that holds its entry
+  (a directory with two names, or none, is something `e2fsck -p` does not
+  repair); an indexed (htree) directory is first made a plain one.
+  `origins.json`, `pending.json` and `inbox-stars` are replaced by
+  exchanging two entries' inodes in one block. `tests/test_install.py`
+  stops `install` (an update) and `uninstall` before each of their writes,
+  runs `e2fsck -p`, then the gizlet/os v0.5.1 launcher's own recovery
+  (`gizlet list`, `gizlet store updates`), and checks that the app and its
+  origin are exactly the old ones or the new ones. (An uninstall cut while
+  `origins.json` is rewritten leaves the origin of the removed app, which
+  nothing reads, as the handheld's own uninstall does.)
 - Raw devices get only whole-sector transfers through an aligned buffer.
 - `GIZLET_CARD_TEST_CRASH_AFTER=N` in the environment makes the process exit
   with status 99 instead of making its (N+1)th write (a test hook).
@@ -363,10 +508,10 @@ Layout:
 
 | Path | |
 | --- | --- |
-| `src/` | gizlet-card: `main.c` (command line, `serve`), `card.c` (open, check, valid flag, close), `disk.c` (devices, the io_manager), `fsx.c` (files and directories on ext4), `op_*.c` (operations), `journal.c` (replay, from debugfs) |
+| `src/` | gizlet-card: `main.c` (command line, `serve`), `card.c` (open, check, valid flag, close), `disk.c` (devices, the io_manager), `fsx.c` (files and directories on ext4), `dirblk.c` (one directory block at a time), `op_*.c` (operations; `op_install.c` install and uninstall), `zip.c` (packages, as the launcher reads them), `json.c` and `ustr.c` (JSON and strings as serde_json and Rust treat them), `journal.c` (replay, from debugfs) |
 | `config/` | `config.h` for the vendored e2fsprogs files, and shims for MinGW |
 | `third_party/e2fsprogs/` | the e2fsprogs 1.47.3 files gizlet-card uses, from `scripts/vendor-e2fsprogs.sh` |
-| `third_party/cjson/`, `third_party/utf8proc/` | cJSON 1.7.19 (JSON), utf8proc 2.12.0 (NFC, case folding) |
+| `third_party/cjson/`, `third_party/utf8proc/`, `third_party/miniz/` | cJSON 1.7.19 (JSON), utf8proc 2.12.0 (NFC, case folding), miniz 3.1.2 (only its inflate, `tinfl`) |
 | `tests/` | the test suite and the Windows CI scripts |
 
 `scripts/vendor-e2fsprogs.sh [TARBALL]` refreshes `third_party/e2fsprogs/`
@@ -379,7 +524,8 @@ the files upstream's build generates.
 scripts/test.sh [BINARY] [-- NAME-FILTER...]
 ```
 
-Runs `tests/test_card.py` (Python 3 standard library) on macOS or Linux.
+Runs `tests/test_card.py` and `tests/test_install.py` (Python 3 standard
+library) on macOS or Linux.
 It needs e2fsprogs' `mke2fs`, `e2fsck`, `debugfs`, `dumpe2fs` and
 `resize2fs` (Homebrew's keg-only `e2fsprogs` is found automatically).
 Synthetic filesystems are made with the image's options (`-b 4096 -i 65536
@@ -395,6 +541,24 @@ are compared through `debugfs` listings and SHA-256.
 | `GC_TEST_LARGE_MB` | size of the large file (default 4200, past 4 GiB) |
 | `GC_TEST_MOUNT=1` | Linux with sudo: replay a journal the kernel left when a loop-mounted image was copied mid-use |
 | `GC_TEST_CRASH_STEP` | cut the crash test's session before every Nth write only |
+| `GIZLET_REF` | the reference for `install` and `uninstall`: `gizlet-cli` of the gizlet/os v0.5.1 launcher (`cargo build --bin gizlet-cli` in `launcher/`); without it those comparisons are skipped |
+| `GC_STORE=1` | also install two packages downloaded from the Store (lights-on, rayui-gallery) |
+
+`tests/test_install.py` makes each change twice from one card image: with
+gizlet-card on the image, and with the reference's `gizlet inbox apply`
+(under `umask 077`, `GIZLET_TARGET=aarch64-unknown-linux-gnu`) on a copy of
+its files (`debugfs rdump`, with the manifests' nanosecond mtimes put
+back), then requires the same tree: paths, contents, modes and, run as
+root, owners (lock files, `*.tmp`, `device/info.json` and the inbox's own
+files aside). Cases: installs, updates and uninstalls with and without an
+origin and with stars; the origin rules; `origins.json` with unknown
+fields, floats at serde_json's edges and an unparseable file; recovery of
+a card cut mid-install (`.old-<id>`, `pending.json` in its sequence form,
+stray staging folders); packages with every mode, folder and compression
+variant; 58 packages both refuse, one per zip, `CHECKSUMS` and manifest
+rule; the boot profile and the stars file rules; an indexed (htree) apps
+folder; a package installed from `device/inbox/`; two Store packages. The
+crash tests cut an update and an uninstall before each of their writes.
 
 Covered: every operation one-shot and in `serve`, the protocol's edge
 cases, the released image (open, check, stage, put, get, rm, close; only
@@ -405,14 +569,17 @@ interrupted writes (valid flag cleared, process killed mid-copy, a session
 cut before each write), errors in the superblock and corrupt bitmaps, no
 space, path escapes and symbolic links, large files, deep and wide trees,
 names (NFC, Windows names, case collisions, numbering), `--fd`, read-only
-devices, packages' unpacked sizes (zip64, comments, broken zips), and `grow`
-from 128 MiB to 2 and 32 GiB.
+devices, packages' unpacked sizes (zip64, comments, broken zips), `grow`
+from 128 MiB to 2 and 32 GiB, and `install` and `uninstall` (above).
 
 CI (`.github/workflows/ci.yml`): the Linux job builds, runs the suite with
-the released image and `GC_TEST_MOUNT=1`, cross-builds the Windows binary,
+the released image and `GC_TEST_MOUNT=1`, builds the reference (gizlet/os
+v0.5.1's `gizlet-cli`, its cargo build cached) and runs
+`tests/test_install.py` against it as root with `GC_STORE=1`, cross-builds the Windows binary,
 checks its imports and makes a card image; the macOS job builds the
 universal binary and runs the suite with it; the Windows job (windows-2025)
-runs `tests/windows_smoke.py` with the `.exe` on that image as a file
+runs `tests/windows_smoke.py` (every operation, `install`, an update in
+`serve` and `uninstall` included) with the `.exe` on that image as a file
 (`--device FILE --offset`) and attached as a VHD (`\\.\PhysicalDriveN`,
 `grow` included), each also as an inherited `--handle`, read/write and
 read-only; a last Linux job checks both resulting images with

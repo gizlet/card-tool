@@ -1,0 +1,2427 @@
+/*
+ * gizlet-card: install and uninstall, as the handheld's own installer does
+ * them (gizlet/os v0.5.1: launcher/src/apps.rs, store.rs, inbox.rs, lib.rs).
+ *
+ * An install unpacks the package into
+ * device/packages/apps/.install-gizlet-card, renames the installed version
+ * to .old-<id>, the new one to <id>, and deletes .old-<id>; before that,
+ * device/store/pending.json records the origin the app takes once its new
+ * version is in place, and origins.json is written and pending.json deleted
+ * after. These are the launcher's names and order, so a write cut short is
+ * finished by the handheld's own recovery (Library::recover for apps/,
+ * Store::recover for pending.json) once e2fsck -p has repaired the card.
+ * To keep every intermediate state one e2fsck -p repairs, a directory is
+ * renamed in one block write (dirblk.c) and files are replaced as
+ * fsx_write_atomic replaces them. Every check runs before the first write.
+ *
+ * Copyright (C) 2026 Gizlet contributors. GPL-2.0; see LICENSE.
+ */
+#include "gc.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+#define FS (card.fs)
+#define MANIFEST "manifest.json"
+#define CHECKSUMS "CHECKSUMS"
+#define STAGING ".install-gizlet-card"
+#define TRASH_SUFFIX "-gizlet-card"
+#define MAX_TOTAL_BYTES (8ULL << 30)
+#define MAX_MANIFEST_BYTES (64ULL << 10)
+#define MAX_CHECKSUMS_BYTES (4ULL << 20)
+#define MAX_SMALL (16u << 20)
+#define DEFAULT_TARGET "aarch64-unknown-linux-gnu"
+#define DEFAULT_TIER "lite"
+
+/* ---- names ---- */
+
+/* apps.rs is_valid_id */
+static int app_id_ok(const char *s, size_t len)
+{
+	size_t i, part = 0, parts = 1;
+
+	if (len > 128)
+		return 0;
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char) s[i];
+
+		if (c == '.') {
+			if (!part)
+				return 0;
+			part = 0;
+			parts++;
+		} else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
+			   c == '_') {
+			part++;
+		} else {
+			return 0;
+		}
+	}
+	return part && parts >= 2;
+}
+
+static int hex_lower(const char *s, size_t len, size_t want)
+{
+	size_t i;
+
+	if (len != want)
+		return 0;
+	for (i = 0; i < len; i++)
+		if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')))
+			return 0;
+	return 1;
+}
+
+/* store.rs is_repo: github.com/<owner>/<repo>. */
+static int repo_ok(const char *r)
+{
+	size_t i, parts = 1, part = 0;
+
+	if (strncmp(r, "github.com/", 11))
+		return 0;
+	for (i = 0; r[i]; i++) {
+		unsigned char c = (unsigned char) r[i];
+
+		if (c == '/') {
+			if (!part)
+				return 0;
+			part = 0;
+			parts++;
+		} else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			   (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			part++;
+		} else {
+			return 0;
+		}
+	}
+	return parts == 3 && part;
+}
+
+/* apps.rs runs_here */
+static int runs_here(const char *target, size_t tlen, const char *device)
+{
+	size_t a = 0, b = 0, sfx = strlen("-unknown-linux-musl");
+
+	if (tlen == strlen(device) && !memcmp(target, device, tlen))
+		return 1;
+	if (!strstr(device, "-linux-") || tlen < sfx ||
+	    memcmp(target + tlen - sfx, "-unknown-linux-musl", sfx))
+		return 0;
+	while (a < tlen && target[a] != '-')
+		a++;
+	while (device[b] && device[b] != '-')
+		b++;
+	return a == b && !memcmp(target, device, a);
+}
+
+static int jv_eq(const struct jv *v, const char *s)
+{
+	return v && v->type == JV_STR && v->len == strlen(s) && !memcmp(v->str, s, v->len);
+}
+
+static char *concat3(const char *a, const char *b, const char *c)
+{
+	size_t la = strlen(a), lb = strlen(b), lc = strlen(c);
+	char *s = gc_xmalloc(la + lb + lc + 1);
+
+	memcpy(s, a, la);
+	memcpy(s + la, b, lb);
+	memcpy(s + la + lb, c, lc + 1);
+	return s;
+}
+
+/* str::lines: the next line, without its \n or \r\n. */
+static int next_line(const char *t, size_t len, size_t *pos, const char **line, size_t *n)
+{
+	const char *nl;
+
+	if (*pos >= len)
+		return 0;
+	*line = t + *pos;
+	nl = memchr(*line, '\n', len - *pos);
+	if (!nl) {
+		*n = len - *pos;
+		*pos = len;
+		return 1;
+	}
+	*n = (size_t) (nl - *line);
+	*pos = (size_t) (nl - t) + 1;
+	if (*n && (*line)[*n - 1] == '\r')
+		(*n)--;
+	return 1;
+}
+
+/* u64::from_str: an optional +, then decimal digits, no overflow. */
+static int u64_parse(const char *s, size_t len, unsigned long long *out)
+{
+	unsigned long long v = 0;
+	size_t i = 0;
+
+	if (len && s[0] == '+')
+		i = 1;
+	if (i == len)
+		return -1;
+	for (; i < len; i++) {
+		unsigned d = (unsigned char) s[i] - '0';
+
+		if (d > 9 || v > (~0ULL - d) / 10)
+			return -1;
+		v = v * 10 + d;
+	}
+	*out = v;
+	return 0;
+}
+
+static unsigned long current_pid(void)
+{
+#ifdef _WIN32
+	return (unsigned long) GetCurrentProcessId();
+#else
+	return (unsigned long) getpid();
+#endif
+}
+
+/* The temporary name write_atomic uses for name. */
+static size_t tmp_len(const char *name)
+{
+	const char *dot = strrchr(name, '.');
+	size_t stem = dot && dot != name ? (size_t) (dot - name) : strlen(name);
+	char pid[24];
+
+	return stem + (size_t) snprintf(pid, sizeof(pid), ".%lu.tmp", current_pid());
+}
+
+/* ---- the card ---- */
+
+/* name in dir: 0 found, 1 missing, -1 an error. */
+static int look(ext2_ino_t dir, const char *name, ext2_ino_t *ino,
+		struct ext2_inode_large *inode)
+{
+	errcode_t err;
+
+	if (!dir)
+		return 1;
+	err = ext2fs_lookup(FS, dir, name, strlen(name), NULL, ino);
+	if (err == EXT2_ET_FILE_NOT_FOUND)
+		return 1;
+	if (err)
+		return gc_fail_ext2(err, "looking up %s", name);
+	return inode && fsx_read_inode(*ino, inode) ? -1 : 0;
+}
+
+/* The subdirectory name of dir, or 0 when it is missing or not one. */
+static int subdir(ext2_ino_t dir, const char *name, ext2_ino_t *out)
+{
+	struct ext2_inode_large inode;
+	ext2_ino_t ino;
+	int rc = look(dir, name, &ino, &inode);
+
+	*out = 0;
+	if (rc < 0)
+		return -1;
+	if (!rc && LINUX_S_ISDIR(inode.i_mode))
+		*out = ino;
+	return 0;
+}
+
+/* fs::read (or read_to_string, utf8) of a regular file: 0, or 1 when it
+ * is missing, not a regular file, larger than max or not UTF-8. */
+static int read_text(ext2_ino_t dir, const char *name, size_t max, int utf8, char **data,
+		     size_t *len)
+{
+	struct ext2_inode_large inode;
+	ext2_ino_t ino;
+	int rc = look(dir, name, &ino, &inode);
+
+	if (rc)
+		return rc;
+	if (!LINUX_S_ISREG(inode.i_mode) || EXT2_I_SIZE(&inode) > max)
+		return 1;
+	if (fsx_read_small(ino, max, data, len))
+		return -1;
+	if (utf8 && !rust_utf8_ok(*data, *len)) {
+		free(*data);
+		*data = NULL;
+		return 1;
+	}
+	return 0;
+}
+
+/* Room in the block that holds name, compacted; 0 when there is no name. */
+static int room_beside(ext2_ino_t dir, const char *name, unsigned *room)
+{
+	blk64_t pblk;
+	ext2_ino_t ino;
+	int rc = look(dir, name, &ino, NULL);
+
+	*room = 0;
+	if (rc)
+		return rc < 0 ? -1 : 0;
+	return dirblk_find(dir, name, &pblk, room);
+}
+
+/* ---- manifest.json: Manifest::parse ---- */
+
+struct manifest {
+	struct jv *root;
+	const struct jv *id, *name, *version, *tier, *target, *entry;
+	int service;
+};
+
+static void manifest_free(struct manifest *m)
+{
+	json_free(m->root);
+	memset(m, 0, sizeof(*m));
+}
+
+enum {
+	M_SCHEMA, M_KIND, M_RUNTIME, M_ID, M_NAME, M_CATEGORY, M_VERSION, M_TIER,
+	M_TARGET, M_ENTRY, M_SETTINGS, M_ICON, M_COLOR, M_DESCRIPTION, M_NAMES,
+	M_DESCRIPTIONS, M_COUNT
+};
+
+static const char *const m_field[M_COUNT] = {
+	"schema", "kind", "runtime", "id", "name", "category", "version", "tier",
+	"target", "entry", "settings", "icon", "color", "description", "names",
+	"descriptions",
+};
+
+/* Option<u32> */
+static int opt_u32(const struct jv *v)
+{
+	return v->type == JV_NULL ||
+	       (v->type == JV_NUM && v->numkind == JN_U64 && v->u <= 0xffffffffULL);
+}
+
+/* Option<String> */
+static int opt_string(const struct jv *v)
+{
+	return v->type == JV_NULL || json_is_string(v);
+}
+
+/* BTreeMap<String, String> */
+static int string_map(const struct jv *v)
+{
+	size_t i;
+
+	if (v->type != JV_OBJ)
+		return 0;
+	for (i = 0; i < v->n; i++)
+		if (!json_is_string(v->keys[i]) || !json_is_string(v->items[i]))
+			return 0;
+	return 1;
+}
+
+static int blank(const struct jv *v)
+{
+	size_t n;
+
+	rust_trim(v->str, v->len, &n);
+	return n == 0;
+}
+
+/* name_problem of a string that may hold NUL. */
+static const char *path_problem(const struct jv *v)
+{
+	if (memchr(v->str, 0, v->len))
+		return "is not a relative path";
+	return zip_name_problem(v->str);
+}
+
+/* Manifest::parse (with validate): 0, or -1 with why. */
+static int parse_manifest(const char *text, size_t len, struct manifest *m, char *why,
+			  size_t whylen)
+{
+	const struct jv *f[M_COUNT];
+	const struct jv *kind;
+	unsigned long long schema = 1;
+	struct jv *root;
+	size_t i, dashes = 0;
+	int k;
+
+	memset(m, 0, sizeof(*m));
+	memset(f, 0, sizeof(f));
+	root = json_parse(text, len, why, whylen);
+	if (!root)
+		return -1;
+	if (root->type != JV_OBJ) {
+		snprintf(why, whylen, "manifest.json must be a JSON object");
+		goto bad;
+	}
+	for (i = 0; i < root->n; i++) {
+		const struct jv *key = root->keys[i], *v = root->items[i];
+		int ok;
+
+		if (!json_is_string(key)) {
+			snprintf(why, whylen, "manifest.json: a key is not valid Unicode");
+			goto bad;
+		}
+		for (k = 0; k < M_COUNT; k++)
+			if (json_key_is(key, m_field[k]))
+				break;
+		if (k == M_COUNT)
+			continue;	/* unknown fields are ignored */
+		if (f[k]) {
+			snprintf(why, whylen, "manifest.json: duplicate field `%s`", m_field[k]);
+			goto bad;
+		}
+		f[k] = v;
+		switch (k) {
+		case M_SCHEMA:
+		case M_RUNTIME:
+			ok = opt_u32(v);
+			break;
+		case M_ID:
+		case M_NAME:
+		case M_VERSION:
+		case M_TIER:
+		case M_TARGET:
+		case M_ENTRY:
+			ok = json_is_string(v);
+			break;
+		case M_NAMES:
+		case M_DESCRIPTIONS:
+			ok = string_map(v);
+			break;
+		default:
+			ok = opt_string(v);
+		}
+		if (!ok) {
+			snprintf(why, whylen, "manifest.json: invalid type for `%s`", m_field[k]);
+			goto bad;
+		}
+	}
+	for (k = M_ID; k <= M_ENTRY; k++)
+		if (k != M_CATEGORY && !f[k]) {
+			snprintf(why, whylen, "manifest.json: missing field `%s`", m_field[k]);
+			goto bad;
+		}
+	/* validate */
+	if (f[M_SCHEMA] && f[M_SCHEMA]->type == JV_NUM)
+		schema = f[M_SCHEMA]->u;
+	kind = f[M_KIND] && f[M_KIND]->type == JV_STR ? f[M_KIND] : NULL;
+	if (!((schema == 1 && (!kind || jv_eq(kind, "app"))) ||
+	      (schema == 2 && kind && (jv_eq(kind, "app") || jv_eq(kind, "service"))))) {
+		snprintf(why, whylen, "unsupported manifest schema or kind");
+		goto bad;
+	}
+	if (f[M_RUNTIME] && f[M_RUNTIME]->type == JV_NUM && f[M_RUNTIME]->u != 1) {
+		snprintf(why, whylen, "unsupported Gizlet runtime %llu", f[M_RUNTIME]->u);
+		goto bad;
+	}
+	if (blank(f[M_NAME]) || blank(f[M_VERSION]) || blank(f[M_ENTRY])) {
+		snprintf(why, whylen, "manifest has no %s",
+			 blank(f[M_NAME]) ? "name" : blank(f[M_VERSION]) ? "version" : "entry");
+		goto bad;
+	}
+	if (!app_id_ok(f[M_ID]->str, f[M_ID]->len)) {
+		snprintf(why, whylen, "id must be reverse-DNS");
+		goto bad;
+	}
+	if (!jv_eq(f[M_TIER], "lite") && !jv_eq(f[M_TIER], "full")) {
+		snprintf(why, whylen, "tier must be lite or full");
+		goto bad;
+	}
+	for (i = 0; i < f[M_TARGET]->len; i++)
+		dashes += f[M_TARGET]->str[i] == '-';
+	if (dashes < 2) {
+		snprintf(why, whylen, "target is not a target triple");
+		goto bad;
+	}
+	for (k = M_ENTRY; k <= M_ICON; k++) {
+		const char *problem;
+
+		if (!f[k] || f[k]->type != JV_STR)
+			continue;
+		problem = path_problem(f[k]);
+		if (problem) {
+			snprintf(why, whylen, "%s %s", m_field[k], problem);
+			goto bad;
+		}
+	}
+	m->root = root;
+	m->id = f[M_ID];
+	m->name = f[M_NAME];
+	m->version = f[M_VERSION];
+	m->tier = f[M_TIER];
+	m->target = f[M_TARGET];
+	m->entry = f[M_ENTRY];
+	m->service = kind && jv_eq(kind, "service");
+	return 0;
+bad:
+	json_free(root);
+	return -1;
+}
+
+/* ---- origins.json and pending.json: Origin, Pending ---- */
+
+struct origin {
+	struct jv *repo, *category, *version, *tag, *sha256;	/* category NULL: none */
+	int has_rid;
+	unsigned long long rid;
+	int dev;
+	struct jv *other;	/* what a newer launcher wrote, sorted */
+};
+
+static void origin_free(struct origin *o)
+{
+	json_free(o->repo);
+	json_free(o->category);
+	json_free(o->version);
+	json_free(o->tag);
+	json_free(o->sha256);
+	json_free(o->other);
+	memset(o, 0, sizeof(*o));
+}
+
+static void origin_copy(struct origin *dst, const struct origin *src)
+{
+	*dst = *src;
+	dst->repo = json_copy(src->repo);
+	dst->category = src->category ? json_copy(src->category) : NULL;
+	dst->version = json_copy(src->version);
+	dst->tag = json_copy(src->tag);
+	dst->sha256 = json_copy(src->sha256);
+	dst->other = json_copy(src->other);
+}
+
+enum { O_REPO, O_CATEGORY, O_RID, O_VERSION, O_TAG, O_SHA256, O_CHANNEL, O_COUNT };
+
+static const char *const o_field[O_COUNT] = {
+	"repo", "category", "repository_id", "version", "tag", "sha256", "channel",
+};
+
+/* An Origin as serde reads one: every string valid, unknown fields kept. */
+static int parse_origin(const struct jv *v, struct origin *o)
+{
+	const struct jv *f[O_COUNT];
+	size_t i;
+	int k;
+
+	memset(o, 0, sizeof(*o));
+	memset(f, 0, sizeof(f));
+	if (v->type != JV_OBJ)
+		return -1;
+	o->other = json_new_object(0);
+	for (i = 0; i < v->n; i++) {
+		const struct jv *key = v->keys[i], *item = v->items[i];
+		int ok;
+
+		if (!json_is_string(key))
+			goto bad;
+		for (k = 0; k < O_COUNT; k++)
+			if (json_key_is(key, o_field[k]))
+				break;
+		if (k == O_COUNT) {
+			if (!json_valid_value(item))
+				goto bad;
+			json_push(o->other, json_copy(key), json_copy(item));
+			continue;
+		}
+		if (f[k])
+			goto bad;
+		f[k] = item;
+		switch (k) {
+		case O_CATEGORY:
+			ok = opt_string(item);
+			break;
+		case O_RID:
+			ok = item->type == JV_NULL ||
+			     (item->type == JV_NUM && item->numkind == JN_U64);
+			break;
+		case O_CHANNEL:
+			ok = json_valid_value(item);
+			break;
+		default:
+			ok = json_is_string(item);
+		}
+		if (!ok)
+			goto bad;
+	}
+	if (!f[O_REPO] || !f[O_VERSION] || !f[O_TAG] || !f[O_SHA256])
+		goto bad;
+	o->repo = json_copy(f[O_REPO]);
+	o->category = f[O_CATEGORY] && f[O_CATEGORY]->type == JV_STR ?
+		      json_copy(f[O_CATEGORY]) : NULL;
+	o->has_rid = f[O_RID] && f[O_RID]->type == JV_NUM;
+	o->rid = o->has_rid ? f[O_RID]->u : 0;
+	o->version = json_copy(f[O_VERSION]);
+	o->tag = json_copy(f[O_TAG]);
+	o->sha256 = json_copy(f[O_SHA256]);
+	o->dev = jv_eq(f[O_CHANNEL], "dev");
+	json_normalize(o->other);
+	return 0;
+bad:
+	origin_free(o);
+	return -1;
+}
+
+/* serde's Serialize of an Origin: its fields in order, then the others. */
+static struct jv *origin_value(const struct origin *o)
+{
+	struct jv *v = json_new_object(1);
+	size_t i;
+
+	json_push(v, json_new_string("repo"), json_copy(o->repo));
+	json_push(v, json_new_string("category"),
+		  o->category ? json_copy(o->category) : json_new_null());
+	json_push(v, json_new_string("repository_id"),
+		  o->has_rid ? json_new_u64(o->rid) : json_new_null());
+	json_push(v, json_new_string("version"), json_copy(o->version));
+	json_push(v, json_new_string("tag"), json_copy(o->tag));
+	json_push(v, json_new_string("sha256"), json_copy(o->sha256));
+	json_push(v, json_new_string("channel"), json_new_string(o->dev ? "dev" : "stable"));
+	for (i = 0; i < o->other->n; i++)
+		json_push(v, json_copy(o->other->keys[i]), json_copy(o->other->items[i]));
+	return v;
+}
+
+/* BTreeMap<String, Origin> */
+struct origins {
+	size_t n;
+	struct jv **ids;
+	struct origin *o;
+};
+
+static void origins_free(struct origins *m)
+{
+	size_t i;
+
+	for (i = 0; i < m->n; i++) {
+		json_free(m->ids[i]);
+		origin_free(&m->o[i]);
+	}
+	free(m->ids);
+	free(m->o);
+	memset(m, 0, sizeof(*m));
+}
+
+static long origins_find(const struct origins *m, const char *id)
+{
+	size_t i;
+
+	for (i = 0; i < m->n; i++)
+		if (jv_eq(m->ids[i], id))
+			return (long) i;
+	return -1;
+}
+
+/* Inserts or replaces; takes key and *o. */
+static void origins_put(struct origins *m, struct jv *key, struct origin *o)
+{
+	size_t i;
+
+	for (i = 0; i < m->n; i++)
+		if (m->ids[i]->len == key->len && !memcmp(m->ids[i]->str, key->str, key->len)) {
+			json_free(key);
+			origin_free(&m->o[i]);
+			m->o[i] = *o;
+			memset(o, 0, sizeof(*o));
+			return;
+		}
+	m->ids = realloc(m->ids, (m->n + 1) * sizeof(*m->ids));
+	m->o = realloc(m->o, (m->n + 1) * sizeof(*m->o));
+	if (!m->ids || !m->o) {
+		fputs("gizlet-card: out of memory\n", stderr);
+		exit(1);
+	}
+	m->ids[m->n] = key;
+	m->o[m->n] = *o;
+	memset(o, 0, sizeof(*o));
+	m->n++;
+}
+
+static void origins_remove(struct origins *m, const char *id)
+{
+	long i = origins_find(m, id);
+
+	if (i < 0)
+		return;
+	json_free(m->ids[i]);
+	origin_free(&m->o[i]);
+	memmove(m->ids + i, m->ids + i + 1, (m->n - i - 1) * sizeof(*m->ids));
+	memmove(m->o + i, m->o + i + 1, (m->n - i - 1) * sizeof(*m->o));
+	m->n--;
+}
+
+/* Store::origins: a file that does not parse reads as none. */
+static void origins_parse(const char *data, size_t len, struct origins *m)
+{
+	struct jv *root = json_parse(data, len, NULL, 0);
+	size_t i;
+
+	memset(m, 0, sizeof(*m));
+	if (!root || root->type != JV_OBJ) {
+		json_free(root);
+		return;
+	}
+	for (i = 0; i < root->n; i++) {
+		struct origin o;
+
+		if (!json_is_string(root->keys[i]) || parse_origin(root->items[i], &o)) {
+			origins_free(m);
+			break;
+		}
+		origins_put(m, json_copy(root->keys[i]), &o);
+	}
+	json_free(root);
+}
+
+/* serde_json::to_vec_pretty of the map. */
+static void origins_text(const struct origins *m, struct sbuf *b)
+{
+	struct jv *top = json_new_object(0);
+	size_t i;
+
+	for (i = 0; i < m->n; i++)
+		json_push(top, json_copy(m->ids[i]), origin_value(&m->o[i]));
+	json_out(b, top, 1, 0);
+	json_free(top);
+}
+
+struct pending {
+	struct jv *id, *before;		/* before NULL: none */
+	int has_origin;
+	struct origin origin;
+};
+
+static void pending_free(struct pending *p)
+{
+	json_free(p->id);
+	json_free(p->before);
+	origin_free(&p->origin);
+	memset(p, 0, sizeof(*p));
+}
+
+/* serde_json::from_slice::<Pending>: a map, or a sequence of its three
+ * fields; unknown fields ignored. */
+static int parse_pending(const char *data, size_t len, struct pending *p)
+{
+	static const char *const names[3] = { "id", "origin", "before" };
+	const struct jv *f[3] = { NULL, NULL, NULL };
+	struct jv *root = json_parse(data, len, NULL, 0);
+	size_t i;
+	int k;
+
+	memset(p, 0, sizeof(*p));
+	if (!root)
+		return -1;
+	if (root->type == JV_OBJ) {
+		for (i = 0; i < root->n; i++) {
+			if (!json_is_string(root->keys[i]))
+				goto bad;
+			for (k = 0; k < 3; k++)
+				if (json_key_is(root->keys[i], names[k]))
+					break;
+			if (k == 3)
+				continue;
+			if (f[k])
+				goto bad;
+			f[k] = root->items[i];
+		}
+	} else if (root->type == JV_ARR && root->n == 3) {
+		for (k = 0; k < 3; k++)
+			f[k] = root->items[k];
+	} else {
+		goto bad;
+	}
+	if (!f[0] || !json_is_string(f[0]))
+		goto bad;
+	if (f[1] && f[1]->type != JV_NULL) {
+		if (parse_origin(f[1], &p->origin))
+			goto bad;
+		p->has_origin = 1;
+	}
+	if (f[2] && f[2]->type != JV_NULL) {
+		if (!json_is_string(f[2]))
+			goto bad;
+		p->before = json_copy(f[2]);
+	}
+	p->id = json_copy(f[0]);
+	json_free(root);
+	return 0;
+bad:
+	json_free(root);
+	pending_free(p);
+	return -1;
+}
+
+/* serde_json::to_vec(&Pending { id, origin, before }) */
+static void pending_text(const char *id, const struct origin *o, const char *before,
+			 struct sbuf *b)
+{
+	struct jv *v = json_new_object(1);
+
+	json_push(v, json_new_string("id"), json_new_string(id));
+	json_push(v, json_new_string("origin"), o ? origin_value(o) : json_new_null());
+	json_push(v, json_new_string("before"), before ? json_new_string(before) : json_new_null());
+	json_out(b, v, 0, 0);
+	json_free(v);
+}
+
+/* ---- the library: apps/ as it is once recovery has run ---- */
+
+struct dirs {
+	ext2_ino_t device, packages, apps, services, store, profiles;
+};
+
+static int dir_or_missing(ext2_ino_t parent, const char *name, const char *label,
+			  ext2_ino_t *out)
+{
+	struct ext2_inode_large inode;
+	ext2_ino_t ino;
+	int rc = look(parent, name, &ino, &inode);
+
+	*out = 0;
+	if (rc < 0)
+		return -1;
+	if (rc)
+		return 0;
+	if (!LINUX_S_ISDIR(inode.i_mode))
+		return gc_fail("invalid", "%s is not a folder", label);
+	*out = ino;
+	return 0;
+}
+
+static int open_dirs(struct dirs *d)
+{
+	memset(d, 0, sizeof(*d));
+	if (dir_or_missing(EXT2_ROOT_INO, "device", "device", &d->device))
+		return -1;
+	if (!d->device)
+		return gc_fail("invalid", "the card has no device folder");
+	if (dir_or_missing(d->device, "packages", "device/packages", &d->packages) ||
+	    dir_or_missing(d->packages, "apps", "device/packages/apps", &d->apps) ||
+	    dir_or_missing(d->device, "store", "device/store", &d->store) ||
+	    subdir(d->packages, "services", &d->services) ||
+	    subdir(EXT2_ROOT_INO, "profiles", &d->profiles))
+		return -1;
+	return 0;
+}
+
+static void format_stamp(char *out, size_t len, long long sec, long nsec)
+{
+	if (sec < 0)
+		snprintf(out, len, "0.000000000");
+	else
+		snprintf(out, len, "%lld.%09ld", sec, nsec);
+}
+
+/* Library::load of the folder dir, which must hold `id`: its manifest and
+ * install stamp. 0, or 1 when it does not load. */
+static int load_app(ext2_ino_t dir, const char *id, struct manifest *m, char stamp[48])
+{
+	struct ext2_inode_large inode;
+	ext2_ino_t ino;
+	char *text, why[256];
+	size_t len;
+	long long sec;
+	long nsec;
+	int rc = look(dir, MANIFEST, &ino, &inode);
+
+	if (rc)
+		return rc;
+	if (!LINUX_S_ISREG(inode.i_mode) || EXT2_I_SIZE(&inode) > MAX_SMALL)
+		return 1;
+	if (fsx_read_small(ino, MAX_SMALL, &text, &len))
+		return -1;
+	rc = !rust_utf8_ok(text, len) || parse_manifest(text, len, m, why, sizeof(why));
+	free(text);
+	if (rc)
+		return 1;
+	if (!jv_eq(m->id, id)) {
+		manifest_free(m);
+		return 1;
+	}
+	fsx_inode_mtime_ns(&inode, &sec, &nsec);
+	format_stamp(stamp, 48, sec, nsec);
+	return 0;
+}
+
+/* apps/<id> once Library::recover has run: <id>, or the backup .old-<id>
+ * it puts back. 0 found, 1 neither. */
+static int app_entry(const struct dirs *d, const char *id, ext2_ino_t *ino,
+		     struct ext2_inode_large *inode, int *backup)
+{
+	char *old;
+	int rc = look(d->apps, id, ino, inode);
+
+	*backup = 0;
+	if (rc <= 0)
+		return rc;
+	old = concat3(".old-", id, "");
+	rc = look(d->apps, old, ino, inode);
+	free(old);
+	if (!rc)
+		*backup = 1;
+	return rc;
+}
+
+/* store.rs install_stamp, once recovery has run: 0, 1 when `id` is not
+ * installed (or does not load). */
+static int stamp_of(const struct dirs *d, const char *id, size_t idlen, char stamp[48])
+{
+	struct ext2_inode_large inode;
+	struct manifest m;
+	ext2_ino_t ino;
+	int backup, rc;
+
+	if (!app_id_ok(id, idlen))
+		return 1;
+	rc = app_entry(d, id, &ino, &inode, &backup);
+	if (rc < 0)
+		return -1;
+	if (!rc && LINUX_S_ISDIR(inode.i_mode)) {
+		rc = load_app(ino, id, &m, stamp);
+		if (!rc)
+			manifest_free(&m);
+		return rc;
+	}
+	rc = look(d->services, id, &ino, &inode);
+	if (rc)
+		return rc;
+	if (!LINUX_S_ISDIR(inode.i_mode))
+		return 1;
+	rc = load_app(ino, id, &m, stamp);
+	if (!rc) {
+		rc = m.service ? 0 : 1;
+		manifest_free(&m);
+	}
+	return rc;
+}
+
+/* ---- Store recovery ---- */
+
+struct store_state {
+	struct origins origins;	/* as they are once Store recovery has run */
+	int pending;		/* pending.json is a file recovery deletes */
+	int commit;		/* recovery writes origins.json */
+};
+
+static int store_state(const struct dirs *d, struct store_state *s)
+{
+	struct ext2_inode_large inode;
+	struct pending p;
+	ext2_ino_t ino;
+	char *data, stamp[48];
+	size_t len;
+	int rc;
+
+	memset(s, 0, sizeof(*s));
+	rc = read_text(d->store, "origins.json", MAX_SMALL, 0, &data, &len);
+	if (rc < 0)
+		return -1;
+	if (!rc) {
+		origins_parse(data, len, &s->origins);
+		free(data);
+	}
+	rc = look(d->store, "pending.json", &ino, &inode);
+	if (rc < 0)
+		return -1;
+	if (rc || !LINUX_S_ISREG(inode.i_mode))
+		return 0;
+	s->pending = 1;
+	rc = read_text(d->store, "pending.json", MAX_SMALL, 0, &data, &len);
+	if (rc)
+		return rc < 0 ? -1 : 0;
+	rc = parse_pending(data, len, &p);
+	free(data);
+	if (rc)
+		return 0;
+	rc = memchr(p.id->str, 0, p.id->len) ? 1 : stamp_of(d, p.id->str, p.id->len, stamp);
+	if (rc < 0) {
+		pending_free(&p);
+		return -1;
+	}
+	if (!rc && !(p.before && jv_eq(p.before, stamp))) {
+		/* The install landed: its origin is recorded. */
+		s->commit = 1;
+		if (p.has_origin) {
+			origins_put(&s->origins, p.id, &p.origin);
+			p.id = NULL;
+		} else {
+			origins_remove(&s->origins, p.id->str);
+		}
+	}
+	pending_free(&p);
+	return 0;
+}
+
+static int write_origins(const struct dirs *d, const struct origins *m)
+{
+	struct sbuf b = { NULL, 0, 0 };
+	int rc;
+
+	origins_text(m, &b);
+	rc = fsx_write_atomic(d->store, "origins.json", b.s, b.len);
+	sbuf_free(&b);
+	return rc;
+}
+
+/* What remove_dir_all removes: a folder or a symbolic link. */
+static int removable(ext2_ino_t ino)
+{
+	struct ext2_inode_large inode;
+
+	if (fsx_read_inode(ino, &inode))
+		return -1;
+	return LINUX_S_ISDIR(inode.i_mode) || LINUX_S_ISLNK(inode.i_mode);
+}
+
+/*
+ * Library::recover for apps/ (services/ is left to the handheld): staging
+ * and removal folders go, a backup beside its app goes, a backup without
+ * one goes back in place. Then Store::recover.
+ */
+static int recover(const struct dirs *d, struct store_state *s)
+{
+	if (d->apps) {
+		struct fsx_entry *e;
+		size_t n, i;
+		int rc = 0;
+
+		if (fsx_list(d->apps, &e, &n))
+			return -1;
+		for (i = 0; i < n && !rc; i++) {
+			const char *name = e[i].name;
+			ext2_ino_t ino;
+			int r;
+
+			if (!strncmp(name, ".install-", 9) || !strncmp(name, ".remove-", 8)) {
+				r = removable(e[i].ino);
+				rc = r < 0 || (r && fsx_remove(d->apps, name));
+				continue;
+			}
+			if (strncmp(name, ".old-", 5) || !app_id_ok(name + 5, strlen(name + 5)))
+				continue;
+			r = look(d->apps, name + 5, &ino, NULL);
+			if (r < 0) {
+				rc = -1;
+			} else if (!r) {
+				r = removable(e[i].ino);
+				rc = r < 0 || (r && fsx_remove(d->apps, name));
+			} else {
+				rc = fsx_rename(d->apps, name, name + 5);
+			}
+		}
+		fsx_free_list(e, n);
+		if (rc)
+			return -1;
+	}
+	if (s->commit && write_origins(d, &s->origins))
+		return -1;
+	if (s->pending && fsx_remove(d->store, "pending.json"))
+		return -1;
+	s->commit = s->pending = 0;
+	return 0;
+}
+
+/* ---- profiles and stars ---- */
+
+/* Profiles::load: profiles/<id>/profile.ini, read as text; its created
+ * time. 0, or 1 when it does not load. */
+static int profile_load(ext2_ino_t profiles, const char *id, unsigned long long *created)
+{
+	const char *line;
+	size_t len, pos = 0, n;
+	ext2_ino_t dir;
+	char *text;
+	int rc;
+
+	if (!hex_lower(id, strlen(id), 16))
+		return 1;
+	if (subdir(profiles, id, &dir))
+		return -1;
+	if (!dir)
+		return 1;
+	rc = read_text(dir, "profile.ini", MAX_SMALL, 1, &text, &len);
+	if (rc)
+		return rc;
+	*created = 0;
+	while (next_line(text, len, &pos, &line, &n)) {
+		const char *eq = memchr(line, '=', n), *k, *v;
+		size_t kl, vl;
+		unsigned long long c;
+
+		if (!eq)
+			continue;
+		k = rust_trim(line, (size_t) (eq - line), &kl);
+		if (kl != 7 || memcmp(k, "created", 7))
+			continue;
+		v = rust_trim(eq + 1, n - (size_t) (eq + 1 - line), &vl);
+		*created = u64_parse(v, vl, &c) ? 0 : c;
+	}
+	free(text);
+	return 0;
+}
+
+/* What gizlet-mount-data mounts next: the profile device/boot-profile
+ * names, else the oldest by created (ties by ID). NULL with none. */
+static int boot_profile(const struct dirs *d, char **out)
+{
+	unsigned long long created, best_created = 0;
+	struct fsx_entry *e;
+	size_t n, i, len, tl;
+	char *text, *best = NULL;
+	const char *t;
+	int rc;
+
+	*out = NULL;
+	if (!d->profiles)
+		return 0;
+	rc = read_text(d->device, "boot-profile", MAX_SMALL, 1, &text, &len);
+	if (rc < 0)
+		return -1;
+	if (!rc) {
+		t = rust_trim(text, len, &tl);
+		if (hex_lower(t, tl, 16)) {
+			char id[17];
+
+			memcpy(id, t, 16);
+			id[16] = 0;
+			rc = profile_load(d->profiles, id, &created);
+			if (rc < 0) {
+				free(text);
+				return -1;
+			}
+			if (!rc) {
+				free(text);
+				*out = gc_strdup(id);
+				return 0;
+			}
+		}
+		free(text);
+	}
+	if (fsx_list(d->profiles, &e, &n))
+		return -1;
+	for (i = 0; i < n; i++) {
+		rc = profile_load(d->profiles, e[i].name, &created);
+		if (rc < 0) {
+			fsx_free_list(e, n);
+			free(best);
+			return -1;
+		}
+		if (rc)
+			continue;
+		if (!best || created < best_created ||
+		    (created == best_created && strcmp(e[i].name, best) < 0)) {
+			free(best);
+			best = gc_strdup(e[i].name);
+			best_created = created;
+		}
+	}
+	fsx_free_list(e, n);
+	*out = best;
+	return 0;
+}
+
+char *install_boot_profile(void)
+{
+	struct dirs d;
+	char *id = NULL;
+
+	if (open_dirs(&d) || boot_profile(&d, &id)) {
+		gc_clear_error();
+		return NULL;
+	}
+	return id;
+}
+
+/* The folder whose inbox-stars star() writes: profiles/<p>/launcher, else
+ * device; *dir 0 while it is still to be made (launcher). */
+static int stars_dir(const struct dirs *d, char **profile, ext2_ino_t *pdir, ext2_ino_t *dir)
+{
+	*pdir = *dir = 0;
+	if (boot_profile(d, profile))
+		return -1;
+	if (!*profile) {
+		*dir = d->device;
+		return 0;
+	}
+	if (subdir(d->profiles, *profile, pdir))
+		return -1;
+	return dir_or_missing(*pdir, "launcher", "the profile's launcher folder", dir);
+}
+
+/* inbox.rs star: id added, once, to inbox-stars (valid IDs, each once, in
+ * order, each followed by \n), rewritten only when it is not there. */
+static int star(ext2_ino_t dir, const char *id)
+{
+	struct sbuf b = { NULL, 0, 0 };
+	const char *line, *t;
+	size_t len = 0, pos = 0, n, tl;
+	char *text = NULL;
+	int rc, found = 0;
+
+	rc = read_text(dir, "inbox-stars", MAX_SMALL, 1, &text, &len);
+	if (rc < 0)
+		return -1;
+	if (rc)
+		len = 0;
+	sbuf_add(&b, "", 0);
+	while (!rc && next_line(text, len, &pos, &line, &n)) {
+		t = rust_trim(line, n, &tl);
+		if (!app_id_ok(t, tl))
+			continue;
+		/* each once: compare with the lines kept so far */
+		{
+			size_t p = 0, keep = 0;
+
+			while (p < b.len) {
+				const char *nl = memchr(b.s + p, '\n', b.len - p);
+				size_t l = (size_t) (nl - (b.s + p));
+
+				if (l == tl && !memcmp(b.s + p, t, tl))
+					keep = 1;
+				p += l + 1;
+			}
+			if (keep)
+				continue;
+		}
+		if (tl == strlen(id) && !memcmp(t, id, tl))
+			found = 1;
+		sbuf_add(&b, t, tl);
+		sbuf_add(&b, "\n", 1);
+	}
+	free(text);
+	if (!found) {
+		sbuf_add(&b, id, strlen(id));
+		sbuf_add(&b, "\n", 1);
+		rc = fsx_write_atomic(dir, "inbox-stars", b.s, b.len);
+	} else {
+		rc = 0;
+	}
+	sbuf_free(&b);
+	return rc;
+}
+
+/* ---- the package ---- */
+
+struct pkg {
+	struct src src;
+	struct host_file *host;
+	struct fsx_reader *reader;
+	struct zentry *e;
+	size_t n;
+	unsigned char (*sha)[32];
+	uint64_t done, total;
+	const char *label;
+};
+
+static void pkg_close(struct pkg *pk)
+{
+	if (pk->host)
+		host_close(pk->host);
+	fsx_reader_close(pk->reader);
+	zip_free_entries(pk->e, pk->n);
+	free(pk->sha);
+	memset(pk, 0, sizeof(*pk));
+}
+
+struct req {
+	const char *src, *inbox, *app;
+	unsigned long long size;
+	char sha[65];
+	unsigned char digest[32];
+	int has_origin, dev, favorite;
+	const char *repo;
+	unsigned long long rid;
+};
+
+static int whole_number(const cJSON *v, unsigned long long *out)
+{
+	double d;
+
+	if (!cJSON_IsNumber(v))
+		return -1;
+	d = v->valuedouble;
+	if (!(d >= 0) || d > 9007199254740992.0 || d != (double) (unsigned long long) d)
+		return -1;
+	*out = (unsigned long long) d;
+	return 0;
+}
+
+static int app_arg(const cJSON *args, const char **app)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(args, "app");
+
+	*app = cJSON_GetStringValue(v);
+	if (!*app)
+		return gc_fail("invalid", "app must name the app's ID");
+	if (!app_id_ok(*app, strlen(*app)))
+		return gc_fail("invalid", "%s is not an app ID", *app);
+	return 0;
+}
+
+/* inbox.rs plain_name, for a package: no folders, no leading dot, .gzl. */
+static int inbox_name_ok(const char *s)
+{
+	size_t n = strlen(s);
+
+	return n > 4 && n <= 255 && s[0] != '.' && !strpbrk(s, "/\\") &&
+	       !strcmp(s + n - 4, ".gzl");
+}
+
+static int parse_install(const cJSON *args, struct req *r)
+{
+	const cJSON *src = cJSON_GetObjectItemCaseSensitive(args, "src");
+	const cJSON *inbox = cJSON_GetObjectItemCaseSensitive(args, "inbox");
+	const cJSON *origin = cJSON_GetObjectItemCaseSensitive(args, "origin");
+	const cJSON *fav = cJSON_GetObjectItemCaseSensitive(args, "favorite");
+	const char *sha = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "sha256"));
+	int i;
+
+	memset(r, 0, sizeof(r[0]));
+	if (app_arg(args, &r->app))
+		return -1;
+	r->src = cJSON_GetStringValue(src);
+	r->inbox = cJSON_GetStringValue(inbox);
+	if ((src && !r->src) || (inbox && !r->inbox) || !r->src == !r->inbox)
+		return gc_fail("invalid", "install takes src (a file on the computer) or inbox (a package in device/inbox)");
+	if (r->inbox && !inbox_name_ok(r->inbox))
+		return gc_fail("invalid", "%s is not a package's name in device/inbox", r->inbox);
+	if (whole_number(cJSON_GetObjectItemCaseSensitive(args, "size"), &r->size))
+		return gc_fail("invalid", "size must be the package's size in bytes");
+	if (!sha || strlen(sha) != 64)
+		return gc_fail("invalid", "sha256 must be 64 hex digits");
+	/* Either case; the origin records it in lowercase, as the Store does. */
+	for (i = 0; i < 64; i++)
+		r->sha[i] = sha[i] >= 'A' && sha[i] <= 'F' ? sha[i] + 32 : sha[i];
+	r->sha[64] = 0;
+	if (!hex_lower(r->sha, 64, 64))
+		return gc_fail("invalid", "sha256 must be 64 hex digits");
+	sha = r->sha;
+	for (i = 0; i < 32; i++) {
+		unsigned hi = sha[2 * i] <= '9' ? sha[2 * i] - '0' : sha[2 * i] - 'a' + 10;
+		unsigned lo = sha[2 * i + 1] <= '9' ? sha[2 * i + 1] - '0' : sha[2 * i + 1] - 'a' + 10;
+
+		r->digest[i] = (unsigned char) (hi << 4 | lo);
+	}
+	if (origin && !cJSON_IsNull(origin)) {
+		const char *channel;
+
+		if (!cJSON_IsObject(origin))
+			return gc_fail("invalid", "origin must be an object or null");
+		r->has_origin = 1;
+		r->repo = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(origin, "repo"));
+		if (!r->repo || !repo_ok(r->repo))
+			return gc_fail("invalid", "origin.repo must be github.com/<owner>/<repo>");
+		if (whole_number(cJSON_GetObjectItemCaseSensitive(origin, "repository_id"), &r->rid))
+			return gc_fail("invalid", "origin.repository_id must be a number");
+		channel = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(origin, "channel"));
+		if (!channel || (strcmp(channel, "stable") && strcmp(channel, "dev")))
+			return gc_fail("invalid", "origin.channel must be stable or dev");
+		r->dev = !strcmp(channel, "dev");
+	}
+	if (fav && !cJSON_IsNull(fav)) {
+		if (!cJSON_IsBool(fav))
+			return gc_fail("invalid", "favorite must be true or false");
+		r->favorite = cJSON_IsTrue(fav);
+	}
+	return 0;
+}
+
+/* Opens the package, checks its size and SHA-256 (as the inbox does). */
+static int open_package(const struct dirs *d, const struct req *r, struct pkg *pk)
+{
+	unsigned char *buf, digest[32];
+	struct sha256 sha;
+	unsigned long long off = 0;
+	int rc = 0;
+
+	if (r->src) {
+		struct host_stat st;
+
+		if (host_lstat(r->src, &st))
+			return host_fail("reading", r->src);
+		if (st.type != HOST_FILE)
+			return gc_fail("invalid", "%s is not a regular file", r->src);
+		if (st.size != r->size)
+			return gc_fail("checksum", "%s has %llu bytes, not %llu", r->src, st.size, r->size);
+		pk->host = host_open_read(r->src);
+		if (!pk->host)
+			return host_fail("opening", r->src);
+		pk->src.pread = host_pread;
+		pk->src.priv = pk->host;
+		pk->label = host_basename(r->src);
+	} else {
+		struct ext2_inode_large inode;
+		ext2_ino_t inbox, ino;
+
+		if (subdir(d->device, "inbox", &inbox))
+			return -1;
+		rc = look(inbox, r->inbox, &ino, &inode);
+		if (rc < 0)
+			return -1;
+		if (rc)
+			return gc_fail("not_found", "%s is not in device/inbox", r->inbox);
+		if (!LINUX_S_ISREG(inode.i_mode))
+			return gc_fail("invalid", "device/inbox/%s is not a file", r->inbox);
+		if (EXT2_I_SIZE(&inode) != r->size)
+			return gc_fail("checksum", "device/inbox/%s has %llu bytes, not %llu",
+				       r->inbox, (unsigned long long) EXT2_I_SIZE(&inode), r->size);
+		if (fsx_reader_open(ino, &pk->reader))
+			return -1;
+		pk->src.pread = fsx_reader_pread;
+		pk->src.priv = pk->reader;
+		pk->label = r->inbox;
+	}
+	pk->src.size = r->size;
+	pk->total = r->size * 3;
+	sha256_init(&sha);
+	buf = gc_xmalloc(1u << 20);
+	while (off < r->size && !rc) {
+		size_t want = r->size - off < (1u << 20) ? (size_t) (r->size - off) : (1u << 20), got;
+
+		if (gc_check_stop() || pk->src.pread(pk->src.priv, off, buf, want, &got)) {
+			rc = -1;
+		} else if (got != want) {
+			rc = gc_fail("checksum", "%s changed while it was read", pk->label);
+		} else {
+			sha256_update(&sha, buf, got);
+			off += got;
+			pk->done += got;
+			gc_progress(pk->done, pk->total, pk->label);
+		}
+	}
+	free(buf);
+	if (rc)
+		return -1;
+	sha256_final(&sha, digest);
+	if (memcmp(digest, r->digest, 32))
+		return gc_fail("checksum", "%s does not match its SHA-256", pk->label);
+	return 0;
+}
+
+/* An entry's data as unpack reads it: at most size + 1 bytes. */
+static int read_entry(struct pkg *pk, const struct zentry *e, int check_name,
+		      int (*cb)(void *, const unsigned char *, size_t), void *priv,
+		      unsigned long long *count)
+{
+	unsigned long long limit = e->size + 1, total = 0;
+	unsigned char *buf;
+	struct zstream *z = zip_stream(&pk->src, e, check_name);
+	int rc = 0;
+
+	if (!z)
+		return -1;
+	buf = gc_xmalloc(1u << 18);
+	while (total < limit) {
+		size_t want = limit - total < (1u << 18) ? (size_t) (limit - total) : (1u << 18);
+		long long n;
+
+		if (gc_check_stop()) {
+			rc = -1;
+			break;
+		}
+		n = zip_read(z, buf, want);
+		if (n < 0) {
+			rc = -1;
+			break;
+		}
+		if (n == 0)
+			break;
+		if (cb && cb(priv, buf, (size_t) n)) {
+			rc = -1;
+			break;
+		}
+		total += (unsigned long long) n;
+	}
+	free(buf);
+	zip_close(z);
+	*count = total;
+	return rc;
+}
+
+struct grab {
+	unsigned char *data;
+	size_t len, max;
+};
+
+static int grab_cb(void *priv, const unsigned char *data, size_t len)
+{
+	struct grab *g = priv;
+	size_t n = g->max - g->len < len ? g->max - g->len : len;
+
+	memcpy(g->data + g->len, data, n);
+	g->len += n;
+	return 0;
+}
+
+static size_t find_file(const struct pkg *pk, const char *name, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < pk->n; i++)
+		if (!pk->e[i].dir && strlen(pk->e[i].name) == len && !memcmp(pk->e[i].name, name, len))
+			return i;
+	return (size_t) -1;
+}
+
+/* apps.rs package_manifest: the manifest read without unpacking. */
+static int package_manifest(struct pkg *pk, struct manifest *m)
+{
+	size_t i = find_file(pk, MANIFEST, strlen(MANIFEST)), llen;
+	struct grab g;
+	unsigned long long got;
+	char why[256], *lossy;
+	int rc;
+
+	if (i == (size_t) -1)
+		return gc_fail("invalid", "%s has no manifest.json", pk->label);
+	if (pk->e[i].size > MAX_MANIFEST_BYTES)
+		return gc_fail("invalid", "%s has a manifest.json larger than 64 KiB", pk->label);
+	g.max = (size_t) pk->e[i].size + 1;
+	g.data = gc_xmalloc(g.max);
+	g.len = 0;
+	if (read_entry(pk, &pk->e[i], 0, grab_cb, &g, &got) || got != pk->e[i].size) {
+		free(g.data);
+		return gc_fail("invalid", "%s has a damaged entry for manifest.json", pk->label);
+	}
+	lossy = rust_lossy(g.data, g.len, &llen);
+	free(g.data);
+	rc = parse_manifest(lossy, llen, m, why, sizeof(why));
+	free(lossy);
+	if (rc)
+		return gc_fail("invalid", "%s: %s", pk->label, why);
+	return 0;
+}
+
+/* needs_loader, from the entry's bytes as they stream past. */
+struct elf {
+	unsigned char head[64];
+	unsigned long long pos, phoff, size;
+	size_t phentsize, phnum, tlen;
+	unsigned char *table;
+	int state;		/* 0 reading the header, 1 the table, 2 not ELF64 LE */
+};
+
+static unsigned long long le64(const unsigned char *p)
+{
+	unsigned long long v = 0;
+	int i;
+
+	for (i = 7; i >= 0; i--)
+		v = v << 8 | p[i];
+	return v;
+}
+
+static void elf_copy(struct elf *x, unsigned long long at, const unsigned char *data, size_t len)
+{
+	unsigned long long lo = at > x->phoff ? at : x->phoff;
+	unsigned long long hi = at + len < x->phoff + x->tlen ? at + len : x->phoff + x->tlen;
+
+	if (lo < hi)
+		memcpy(x->table + (lo - x->phoff), data + (lo - at), (size_t) (hi - lo));
+}
+
+static int elf_cb(void *priv, const unsigned char *data, size_t len)
+{
+	struct elf *x = priv;
+
+	if (x->pos < 64) {
+		size_t n = 64 - x->pos < len ? (size_t) (64 - x->pos) : len;
+
+		memcpy(x->head + x->pos, data, n);
+	}
+	if (x->state == 0 && x->pos + len >= 64) {
+		const unsigned char *h = x->head;
+
+		x->phoff = le64(h + 32);
+		x->phentsize = h[54] | (size_t) h[55] << 8;
+		x->phnum = h[56] | (size_t) h[57] << 8;
+		if (memcmp(h, "\177ELF", 4) || h[4] != 2 || h[5] != 1 || x->phentsize < 4 ||
+		    x->phnum > 512 || x->phoff > x->size ||
+		    (unsigned long long) x->phentsize * x->phnum > x->size - x->phoff) {
+			x->state = 2;
+		} else {
+			x->state = 1;
+			x->tlen = x->phentsize * x->phnum;
+			x->table = gc_xmalloc(x->tlen ? x->tlen : 1);
+			elf_copy(x, 0, x->head, 64);
+		}
+	}
+	if (x->state == 1)
+		elf_copy(x, x->pos, data, len);
+	x->pos += len;
+	return 0;
+}
+
+static int elf_needs_loader(const struct elf *x)
+{
+	size_t i;
+
+	if (x->state != 1 || x->size < 64)
+		return 0;
+	for (i = 0; i + x->phentsize <= x->tlen; i += x->phentsize) {
+		const unsigned char *p = x->table + i;
+
+		if ((p[0] | p[1] << 8 | p[2] << 16 | (unsigned long) p[3] << 24) == 3)
+			return 1;
+	}
+	return 0;
+}
+
+/* What pass one found. */
+struct scan {
+	unsigned long long files, bytes;
+	size_t dirs;			/* folders unpacking makes, the root not counted */
+	unsigned long long blocks;	/* what it takes on the card */
+};
+
+struct hashing {
+	struct sha256 sha;
+	struct pkg *pk;
+	const char *label;
+	struct grab *grab;
+	struct elf *elf;
+};
+
+static int hash_cb(void *priv, const unsigned char *data, size_t len)
+{
+	struct hashing *h = priv;
+
+	sha256_update(&h->sha, data, len);
+	if (h->grab)
+		grab_cb(h->grab, data, len);
+	if (h->elf)
+		elf_cb(h->elf, data, len);
+	h->pk->done += len;
+	gc_progress(h->pk->done, h->pk->total, h->label);
+	return 0;
+}
+
+static int cmp_name(const void *a, const void *b)
+{
+	return strcmp(*(char *const *) a, *(char *const *) b);
+}
+
+/* The folders unpacking creates: every folder entry and every parent. */
+static size_t count_dirs(const struct pkg *pk)
+{
+	char **all = NULL;
+	size_t n = 0, cap = 0, i, unique = 0;
+
+	for (i = 0; i < pk->n; i++) {
+		char *name = pk->e[i].name, *p;
+
+		for (p = name; ; p++) {
+			if (*p == '/' || (!*p && pk->e[i].dir)) {
+				if (n == cap) {
+					cap = cap ? cap * 2 : 64;
+					all = realloc(all, cap * sizeof(*all));
+					if (!all) {
+						fputs("gizlet-card: out of memory\n", stderr);
+						exit(1);
+					}
+				}
+				all[n] = gc_xmalloc((size_t) (p - name) + 1);
+				memcpy(all[n], name, (size_t) (p - name));
+				all[n][p - name] = 0;
+				n++;
+			}
+			if (!*p)
+				break;
+		}
+	}
+	if (n)
+		qsort(all, n, sizeof(*all), cmp_name);
+	for (i = 0; i < n; i++) {
+		if (!i || strcmp(all[i], all[i - 1]))
+			unique++;
+	}
+	for (i = 0; i < n; i++)
+		free(all[i]);
+	free(all);
+	return unique;
+}
+
+/* unpack's CHECKSUMS rules, against the hashes of pass one. */
+static int verify_checksums(struct pkg *pk, const char *text, size_t len)
+{
+	static const char hex[] = "0123456789abcdef";
+	char **names;
+	size_t *index, nfiles = 0, i, pos = 0, n;
+	unsigned char *checked;
+	const char *line;
+	int rc = 0;
+
+	if (!rust_utf8_ok(text, len))
+		return gc_fail("checksum", "%s: CHECKSUMS is not UTF-8", pk->label);
+	names = gc_xmalloc((pk->n ? pk->n : 1) * sizeof(*names));
+	for (i = 0; i < pk->n; i++)
+		if (!pk->e[i].dir && strcmp(pk->e[i].name, CHECKSUMS))
+			names[nfiles++] = pk->e[i].name;
+	qsort(names, nfiles, sizeof(*names), cmp_name);
+	index = gc_xmalloc((nfiles ? nfiles : 1) * sizeof(*index));
+	for (i = 0; i < nfiles; i++)
+		index[i] = find_file(pk, names[i], strlen(names[i]));
+	checked = calloc(nfiles ? nfiles : 1, 1);
+	if (!checked) {
+		fputs("gizlet-card: out of memory\n", stderr);
+		exit(1);
+	}
+	while (!rc && next_line(text, len, &pos, &line, &n)) {
+		const char *rel, *sep;
+		size_t tl, rl, sl, lo = 0, hi = nfiles;
+		long found = -1;
+
+		rust_trim(line, n, &tl);
+		if (!tl)
+			continue;
+		sep = NULL;
+		for (i = 0; i + 1 < n; i++)
+			if (line[i] == ' ' && line[i + 1] == ' ') {
+				sep = line + i;
+				break;
+			}
+		if (!sep) {
+			rc = gc_fail("checksum", "%s: bad CHECKSUMS line", pk->label);
+			break;
+		}
+		sl = (size_t) (sep - line);
+		rel = sep + 2;
+		rl = n - sl - 2;
+		while (lo < hi) {
+			size_t mid = (lo + hi) / 2, ml = strlen(names[mid]);
+			int c = memcmp(names[mid], rel, ml < rl ? ml : rl);
+
+			if (!c)
+				c = (ml > rl) - (ml < rl);
+			if (!c) {
+				found = (long) mid;
+				break;
+			}
+			if (c < 0)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if (found < 0) {
+			rc = gc_fail("checksum", "%s: CHECKSUMS lists a file the package does not hold",
+				     pk->label);
+		} else if (checked[found]) {
+			rc = gc_fail("checksum", "%s: %s is listed twice in CHECKSUMS", pk->label,
+				     names[found]);
+		} else {
+			const unsigned char *d = pk->sha[index[found]];
+			int ok = sl == 64;
+
+			for (i = 0; ok && i < 64; i++) {
+				char c = line[i];
+
+				if (c >= 'A' && c <= 'Z')
+					c += 32;
+				ok = c == hex[(d[i / 2] >> (i % 2 ? 0 : 4)) & 15];
+			}
+			if (!ok)
+				rc = gc_fail("checksum", "%s: %s does not match its checksum",
+					     pk->label, names[found]);
+			checked[found] = 1;
+		}
+	}
+	for (i = 0; !rc && i < nfiles; i++)
+		if (!checked[i])
+			rc = gc_fail("checksum", "%s: %s is not listed in CHECKSUMS", pk->label, names[i]);
+	free(checked);
+	free(index);
+	free(names);
+	return rc;
+}
+
+/*
+ * Pass one: everything unpack checks, before anything is written. Each
+ * file is inflated and hashed; CHECKSUMS, manifest.json and the entry are
+ * checked as unpack and install_staged check them once unpacked.
+ */
+static int scan_package(struct pkg *pk, struct manifest *m, struct scan *sc)
+{
+	unsigned long long total = 0, got;
+	struct grab sums = { NULL, 0, 0 }, mani = { NULL, 0, 0 };
+	struct manifest strict;
+	struct elf elf;
+	char why[256];
+	size_t i, ci, mi, ei;
+	int musl, rc = -1;
+
+	memset(sc, 0, sizeof(*sc));
+	memset(&elf, 0, sizeof(elf));
+	for (i = 0; i < pk->n; i++)
+		total += pk->e[i].size;
+	if (total > MAX_TOTAL_BYTES)
+		return gc_fail("invalid", "%s is larger than 8 GiB unpacked", pk->label);
+	ci = find_file(pk, CHECKSUMS, strlen(CHECKSUMS));
+	if (ci == (size_t) -1)
+		return gc_fail("invalid", "%s has no CHECKSUMS", pk->label);
+	if (pk->e[ci].size > MAX_CHECKSUMS_BYTES)
+		return gc_fail("invalid", "%s has a CHECKSUMS larger than 4 MiB", pk->label);
+	mi = find_file(pk, MANIFEST, strlen(MANIFEST));
+	ei = find_file(pk, m->entry->str, m->entry->len);
+	musl = m->target->len >= 5 && !memcmp(m->target->str + m->target->len - 5, "-musl", 5);
+	pk->sha = calloc(pk->n ? pk->n : 1, 32);
+	if (!pk->sha) {
+		fputs("gizlet-card: out of memory\n", stderr);
+		exit(1);
+	}
+	for (total = 0, i = 0; i < pk->n; i++)
+		if (!pk->e[i].dir)
+			total += pk->e[i].size;
+	pk->total = pk->done + 2 * total;
+	sums.max = (size_t) pk->e[ci].size;
+	sums.data = gc_xmalloc(sums.max + 1);
+	mani.max = (size_t) pk->e[mi].size;
+	mani.data = gc_xmalloc(mani.max + 1);
+	for (i = 0; i < pk->n; i++) {
+		struct hashing h;
+
+		if (pk->e[i].dir)
+			continue;
+		memset(&h, 0, sizeof(h));
+		sha256_init(&h.sha);
+		h.pk = pk;
+		h.label = pk->e[i].name;
+		h.grab = i == ci ? &sums : i == mi ? &mani : NULL;
+		if (i == ei && musl) {
+			elf.size = pk->e[i].size;
+			h.elf = &elf;
+		}
+		if (read_entry(pk, &pk->e[i], 1, hash_cb, &h, &got))
+			goto out;
+		if (got != pk->e[i].size) {
+			gc_fail("checksum", "%s: %s has the wrong size", pk->label, pk->e[i].name);
+			goto out;
+		}
+		sha256_final(&h.sha, pk->sha[i]);
+		sc->files++;
+		sc->bytes += pk->e[i].size;
+		sc->blocks += fsx_blocks_for(pk->e[i].size);
+	}
+	if (verify_checksums(pk, (const char *) sums.data, sums.len))
+		goto out;
+	if (!rust_utf8_ok(mani.data, mani.len)) {
+		gc_fail("invalid", "%s: manifest.json is not UTF-8", pk->label);
+		goto out;
+	}
+	if (parse_manifest((const char *) mani.data, mani.len, &strict, why, sizeof(why))) {
+		gc_fail("invalid", "%s: %s", pk->label, why);
+		goto out;
+	}
+	manifest_free(m);
+	*m = strict;
+	if (ei == (size_t) -1) {
+		gc_fail("invalid", "%s has no entry file %s", pk->label, m->entry->str);
+		goto out;
+	}
+	if (musl && elf_needs_loader(&elf)) {
+		gc_fail("target", "%s is a dynamically linked musl program; musl packages must be static",
+			m->id->str);
+		goto out;
+	}
+	sc->dirs = count_dirs(pk);
+	rc = 0;
+out:
+	free(elf.table);
+	free(sums.data);
+	free(mani.data);
+	return rc;
+}
+
+/* ---- pass two: writing ---- */
+
+struct zsrc {
+	struct zstream *z;
+};
+
+static long long zsrc_read(void *priv, void *buf, size_t len)
+{
+	struct zsrc *s = priv;
+	size_t got = 0;
+
+	while (got < len) {
+		long long n = zip_read(s->z, (char *) buf + got, len - got);
+
+		if (n < 0)
+			return -1;
+		if (n == 0)
+			break;
+		got += (size_t) n;
+	}
+	return (long long) got;
+}
+
+/* create_dir_all inside the staging folder: every part of rel (but the
+ * last with file), 0700 as under the launcher's umask 077. */
+static int make_dirs(ext2_ino_t root, const char *rel, int file, ext2_ino_t *out,
+		     const char **base)
+{
+	char *copy = gc_strdup(rel), *part = copy, *slash;
+	ext2_ino_t cur = root;
+	int rc = 0;
+
+	for (;;) {
+		struct ext2_inode_large inode;
+		ext2_ino_t next;
+		int r;
+
+		slash = strchr(part, '/');
+		if (!slash && file)
+			break;
+		if (slash)
+			*slash = 0;
+		r = look(cur, part, &next, &inode);
+		if (r < 0) {
+			rc = -1;
+			break;
+		}
+		if (r) {
+			if (fsx_mkdir(cur, part, 0700, 0, &next)) {
+				rc = -1;
+				break;
+			}
+		} else if (!LINUX_S_ISDIR(inode.i_mode)) {
+			rc = gc_fail("invalid", "%s is both a file and a folder", part);
+			break;
+		}
+		cur = next;
+		if (!slash)
+			break;
+		part = slash + 1;
+	}
+	*out = cur;
+	if (base)
+		*base = rel + (part - copy);
+	free(copy);
+	return rc;
+}
+
+static int unpack(struct pkg *pk, const struct manifest *m, ext2_ino_t stage)
+{
+	size_t i;
+
+	for (i = 0; i < pk->n; i++) {
+		const struct zentry *e = &pk->e[i];
+		unsigned char sha[32];
+		const char *base;
+		struct zsrc s;
+		ext2_ino_t parent, ino;
+		int mode, rc;
+
+		if (e->dir) {
+			if (make_dirs(stage, e->name, 0, &parent, NULL))
+				return -1;
+			continue;
+		}
+		if (make_dirs(stage, e->name, 1, &parent, &base))
+			return -1;
+		mode = e->executable || jv_eq(m->entry, e->name) ? 0755 : 0644;
+		s.z = zip_stream(&pk->src, e, 1);
+		if (!s.z)
+			return -1;
+		rc = fsx_create(parent, base, mode, e->size, zsrc_read, &s, sha, &pk->done,
+				pk->total, e->name, 0, &ino);
+		zip_close(s.z);
+		if (rc)
+			return -1;
+		if (memcmp(sha, pk->sha[i], 32))
+			return gc_fail("checksum", "%s: %s changed while it was copied", pk->label,
+				       e->name);
+	}
+	return 0;
+}
+
+/* The new manifest's mtime is the install stamp: with nanoseconds, and
+ * never the one before, so Store recovery can tell the install landed. */
+static int stamp_new(ext2_ino_t stage, const char *before)
+{
+	struct ext2_inode_large inode;
+	ext2_ino_t ino;
+	char stamp[48];
+	long long sec;
+	long nsec;
+
+	if (look(stage, MANIFEST, &ino, &inode))
+		return -1;
+	fsx_inode_mtime_ns(&inode, &sec, &nsec);
+	format_stamp(stamp, sizeof(stamp), sec, nsec);
+	if (!before || strcmp(stamp, before))
+		return 0;
+	if (sec < 0)
+		sec = 0;
+	if (++nsec >= 1000000000L) {
+		nsec = 0;
+		sec++;
+	}
+	if (fsx_set_mtime_ns(ino, &sec, &nsec))
+		return -1;
+	format_stamp(stamp, sizeof(stamp), sec, nsec);
+	if (!strcmp(stamp, before)) {
+		/* No room for nanoseconds in this inode: a second later. */
+		sec++;
+		if (fsx_set_mtime_ns(ino, &sec, &nsec))
+			return -1;
+	}
+	return 0;
+}
+
+/* A directory entry that grows from name a to name b needs this much more
+ * room in its block. */
+static unsigned grow(size_t a, size_t b)
+{
+	unsigned na = dirblk_need(a), nb = dirblk_need(b);
+
+	return nb > na ? nb - na : 0;
+}
+
+/* Room for the files written as write_atomic writes them. */
+static int check_atomic_room(ext2_ino_t dir, const char *name, unsigned extra)
+{
+	unsigned room;
+
+	if (room_beside(dir, name, &room))
+		return -1;
+	if (!dir)
+		return 0;
+	{
+		ext2_ino_t ino;
+		int rc = look(dir, name, &ino, NULL);
+
+		if (rc)
+			return rc < 0 ? -1 : 0;
+	}
+	if (room < dirblk_need(tmp_len(name)) + extra)
+		return gc_fail("unsupported",
+			       "the directory block that holds %s is too full to replace it safely",
+			       name);
+	return 0;
+}
+
+/* services/<id>, or its backup: 1 when either is there. */
+static int service_present(const struct dirs *d, const char *id)
+{
+	char *old = concat3(".old-", id, "");
+	ext2_ino_t ino;
+	int a = look(d->services, id, &ino, NULL);
+	int b = a ? look(d->services, old, &ino, NULL) : 0;
+
+	free(old);
+	if (a < 0 || b < 0)
+		return -1;
+	return !a || !b;
+}
+
+static void cleanup(const struct dirs *d, int staged, int pending)
+{
+	struct gc_error saved = gc_err;
+	ext2_ino_t ino;
+
+	gc_clear_error();
+	if (staged && !look(d->apps, STAGING, &ino, NULL))
+		fsx_remove(d->apps, STAGING);
+	gc_clear_error();
+	if (pending && !look(d->store, "pending.json", &ino, NULL))
+		fsx_remove(d->store, "pending.json");
+	gc_clear_error();
+	card_flush();
+	gc_err = saved;
+}
+
+static int install(const cJSON *args, cJSON **result)
+{
+	struct req r;
+	struct dirs d;
+	struct pkg pk;
+	struct scan sc;
+	struct manifest m, old;
+	struct store_state st;
+	struct origin neworigin;
+	struct ext2_inode_large inode;
+	struct sbuf b = { NULL, 0, 0 };
+	char before[48], *old_name = NULL, *profile = NULL, *target = NULL, *tier = NULL;
+	ext2_ino_t ino, stage, pdir = 0, sdir = 0;
+	int installed = 0, has_old = 0, backup = 0, recorded, staged = 0, pending = 0;
+	int starred = 0, rc = -1;
+	unsigned long long needed;
+	long long free_bytes;
+	size_t idlen;
+	blk64_t blk;
+
+	memset(&pk, 0, sizeof(pk));
+	memset(&m, 0, sizeof(m));
+	memset(&old, 0, sizeof(old));
+	memset(&st, 0, sizeof(st));
+	memset(&neworigin, 0, sizeof(neworigin));
+	before[0] = 0;
+	if (parse_install(args, &r))
+		return -1;
+	idlen = strlen(r.app);
+	if (card_open() || card_can_write() || open_dirs(&d))
+		return -1;
+
+	/* 1. the source's size and SHA-256 */
+	if (open_package(&d, &r, &pk))
+		goto out;
+	/* 2, 3. the zip and the manifest */
+	if (zip_entries(&pk.src, &pk.e, &pk.n) || package_manifest(&pk, &m))
+		goto out;
+	if (!jv_eq(m.id, r.app)) {
+		gc_fail("invalid", "the package holds %s, not %s", m.id->str, r.app);
+		goto out;
+	}
+	if (m.service) {
+		gc_fail("unsupported", "%s is a service; services are installed through the inbox",
+			r.app);
+		goto out;
+	}
+	{
+		ext2_ino_t dev = d.device;
+		cJSON *info;
+		int present;
+
+		info = fsx_read_json(dev, "info.json", &present);
+		gc_clear_error();
+		target = gc_strdup(cJSON_IsString(cJSON_GetArrayItem(
+				cJSON_GetObjectItemCaseSensitive(info, "targets"), 0)) ?
+			cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(info, "targets"), 0)->valuestring :
+			DEFAULT_TARGET);
+		tier = gc_strdup(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(info, "tier")) ?
+			cJSON_GetObjectItemCaseSensitive(info, "tier")->valuestring : DEFAULT_TIER);
+		cJSON_Delete(info);
+	}
+	if (!runs_here(m.target->str, m.target->len, target)) {
+		gc_fail("target", "%s is built for %s; this card's handheld runs %s", r.app,
+			m.target->str, target);
+		goto out;
+	}
+	if (jv_eq(m.tier, "full") && strcmp(tier, "full")) {
+		gc_fail("tier", "%s needs a full-tier device; this one is %s", r.app, tier);
+		goto out;
+	}
+	if (scan_package(&pk, &m, &sc))
+		goto out;
+
+	/* 4. installed as a service */
+	old_name = concat3(".old-", r.app, "");
+	switch (service_present(&d, r.app)) {
+	case 0:
+		break;
+	case 1:
+		gc_fail("invalid", "%s is installed as a service; uninstall it first", r.app);
+		/* fall through */
+	default:
+		goto out;
+	}
+	/* What is installed, once recovery has run. */
+	switch (app_entry(&d, r.app, &ino, &inode, &backup)) {
+	case 1:
+		break;
+	case 0:
+		if (!LINUX_S_ISDIR(inode.i_mode)) {
+			gc_fail("invalid", "device/packages/apps/%s is not a folder", r.app);
+			goto out;
+		}
+		has_old = 1;
+		{
+			int l = load_app(ino, r.app, &old, before);
+
+			if (l < 0)
+				goto out;
+			installed = !l;
+			if (!installed)
+				before[0] = 0;
+		}
+		if (installed && old.service) {
+			gc_fail("invalid", "%s is installed as a service; uninstall it first", r.app);
+			goto out;
+		}
+		break;
+	default:
+		goto out;
+	}
+	if (store_state(&d, &st))
+		goto out;
+
+	/* 5. check_replace */
+	if (r.has_origin) {
+		long i = origins_find(&st.origins, r.app);
+
+		if (installed) {
+			if (i < 0) {
+				gc_fail("origin", "%s is installed from a file, not from %s; uninstall it first",
+					r.app, r.repo);
+				goto out;
+			}
+			if (!jv_eq(st.origins.o[i].repo, r.repo)) {
+				gc_fail("origin", "%s is installed from %s, not %s; uninstall it first",
+					r.app, st.origins.o[i].repo->str, r.repo);
+				goto out;
+			}
+			if (st.origins.o[i].has_rid && st.origins.o[i].rid != r.rid) {
+				gc_fail("origin", "%s is now another repository than the one %s came from",
+					r.repo, r.app);
+				goto out;
+			}
+		}
+		/* What the Store and a newer launcher recorded stays, while the
+		 * repository does. */
+		neworigin.repo = json_new_string(r.repo);
+		if (i >= 0 && jv_eq(st.origins.o[i].repo, r.repo)) {
+			neworigin.category = st.origins.o[i].category ?
+					     json_copy(st.origins.o[i].category) : NULL;
+			neworigin.other = json_copy(st.origins.o[i].other);
+		} else {
+			neworigin.other = json_new_object(1);
+		}
+		neworigin.has_rid = 1;
+		neworigin.rid = r.rid;
+		neworigin.version = json_new_stringn(m.version->str, m.version->len);
+		{
+			char *tag = gc_xmalloc(m.version->len + 2);
+
+			tag[0] = 'v';
+			memcpy(tag + 1, m.version->str, m.version->len);
+			neworigin.tag = json_new_stringn(tag, m.version->len + 1);
+			free(tag);
+		}
+		neworigin.sha256 = json_new_string(r.sha);
+		neworigin.dev = r.dev;
+	}
+	recorded = r.has_origin || origins_find(&st.origins, r.app) >= 0;
+
+	/* 6. space, with the old version still there */
+	needed = sc.blocks + sc.dirs + 1 + (sc.files + sc.dirs) * 64 / FS->blocksize + 16;
+	free_bytes = card_free_bytes();
+	if ((long long) (needed * FS->blocksize) > free_bytes) {
+		gc_fail_space((long long) (needed * FS->blocksize), free_bytes);
+		goto out;
+	}
+	/* Renames and replacements that must each be one block write. */
+	if (has_old && !backup) {
+		unsigned room;
+
+		if (room_beside(d.apps, r.app, &room))
+			goto out;
+		if (room < grow(idlen, idlen + 5)) {
+			gc_fail("unsupported",
+				"the directory block that holds %s is too full to replace it safely", r.app);
+			goto out;
+		}
+	}
+	if (check_atomic_room(d.store, "origins.json", dirblk_need(strlen("pending.json"))))
+		goto out;
+	if (r.favorite) {
+		if (stars_dir(&d, &profile, &pdir, &sdir) || (sdir && check_atomic_room(sdir, "inbox-stars", 0)))
+			goto out;
+	}
+
+	/* Writes */
+	if (card_begin_write())
+		goto out;
+	/* 7. recovery */
+	if (recover(&d, &st))
+		goto fail;
+	/* 8. pending.json, in device/store */
+	if (!d.store && fsx_mkdir(d.device, "store", 0700, 0, &d.store))
+		goto fail;
+	pending_text(r.app, r.has_origin ? &neworigin : NULL, installed ? before : NULL, &b);
+	pending = 1;
+	if (fsx_write_atomic(d.store, "pending.json", b.s, b.len))
+		goto fail;
+	/* 9. unpacking into the staging folder, its entry placed where it can
+	 * be renamed to <id> in one write */
+	if ((!d.packages && fsx_mkdir(d.device, "packages", 0700, 0, &d.packages)) ||
+	    (!d.apps && fsx_mkdir(d.packages, "apps", 0700, 0, &d.apps)))
+		goto fail;
+	if (dirblk_unindex(d.apps))
+		goto fail;
+	if (dirblk_pick(d.apps, dirblk_need(idlen > strlen(STAGING) ? idlen : strlen(STAGING)) +
+			grow(idlen, idlen + 5), &blk))
+		goto fail;
+	staged = 1;
+	if (fsx_mkdir_at(d.apps, STAGING, 0700, 0, &stage, blk))
+		goto fail;
+	if (unpack(&pk, &m, stage) || stamp_new(stage, installed ? before : NULL))
+		goto fail;
+	/* 10. into place */
+	if (has_old && fsx_rename(d.apps, r.app, old_name))
+		goto fail;
+	if (fsx_rename(d.apps, STAGING, r.app)) {
+		struct gc_error saved = gc_err;
+
+		gc_clear_error();
+		if (has_old)
+			fsx_rename(d.apps, old_name, r.app);
+		gc_err = saved;
+		goto fail;
+	}
+	staged = 0;
+	if (has_old && fsx_remove(d.apps, old_name))
+		goto flush;
+	/* 11. its origin, then pending.json goes */
+	if (r.has_origin) {
+		struct origin copy;
+
+		origin_copy(&copy, &neworigin);
+		origins_put(&st.origins, json_new_string(r.app), &copy);
+	} else {
+		origins_remove(&st.origins, r.app);
+	}
+	if (recorded && write_origins(&d, &st.origins))
+		goto flush;
+	pending = 0;
+	if (fsx_remove(d.store, "pending.json"))
+		goto flush;
+	/* 12. the star */
+	if (r.favorite) {
+		ext2_ino_t dir = profile ? sdir : d.device;
+
+		if (profile && !dir && pdir && fsx_mkdir(pdir, "launcher", 0700, 0, &dir))
+			dir = 0;
+		if (dir && !star(dir, r.app))
+			starred = 1;
+		gc_clear_error();
+	}
+	if (card_flush())
+		goto out;
+	*result = cJSON_CreateObject();
+	cJSON_AddStringToObject(*result, "id", r.app);
+	cJSON_AddStringToObject(*result, "version", m.version->str);
+	cJSON_AddItemToObject(*result, "files", gc_num((long long) sc.files));
+	cJSON_AddItemToObject(*result, "bytes", gc_num((long long) sc.bytes));
+	if (installed)
+		cJSON_AddStringToObject(*result, "replaced", old.version->str);
+	else
+		cJSON_AddNullToObject(*result, "replaced");
+	cJSON_AddBoolToObject(*result, "starred", starred);
+	rc = 0;
+	goto out;
+fail:
+	cleanup(&d, staged, pending);
+	goto out;
+flush:
+	{
+		struct gc_error saved = gc_err;
+
+		gc_clear_error();
+		card_flush();
+		gc_err = saved;
+	}
+out:
+	sbuf_free(&b);
+	free(old_name);
+	free(profile);
+	free(target);
+	free(tier);
+	origin_free(&neworigin);
+	origins_free(&st.origins);
+	manifest_free(&m);
+	manifest_free(&old);
+	pkg_close(&pk);
+	return rc;
+}
+
+int op_install(const cJSON *args, cJSON **result)
+{
+	return install(args, result);
+}
+
+/* ---- uninstall ---- */
+
+int op_uninstall(const cJSON *args, cJSON **result)
+{
+	struct ext2_inode_large inode;
+	struct store_state st;
+	struct manifest m;
+	struct dirs d;
+	char stamp[48], *old_name, *trash;
+	const char *app;
+	ext2_ino_t ino;
+	int backup, rc;
+	size_t idlen;
+	unsigned room;
+
+	if (app_arg(args, &app))
+		return -1;
+	idlen = strlen(app);
+	if (card_open() || card_can_write() || open_dirs(&d))
+		return -1;
+	rc = app_entry(&d, app, &ino, &inode, &backup);
+	if (rc < 0)
+		return -1;
+	if (rc) {
+		rc = service_present(&d, app);
+		if (rc < 0)
+			return -1;
+		if (rc)
+			return gc_fail("unsupported", "%s is a service; services are uninstalled through the inbox", app);
+		*result = cJSON_CreateObject();
+		cJSON_AddBoolToObject(*result, "removed", 0);
+		return 0;
+	}
+	if (!LINUX_S_ISDIR(inode.i_mode))
+		return gc_fail("invalid", "device/packages/apps/%s is not a folder", app);
+	rc = load_app(ino, app, &m, stamp);
+	if (rc < 0)
+		return -1;
+	if (rc)
+		return gc_fail("invalid", "%s is installed, but its manifest does not load; the handheld cannot remove it either",
+			       app);
+	manifest_free(&m);
+	old_name = concat3(".old-", app, "");
+	trash = concat3(".remove-", app, TRASH_SUFFIX);
+	rc = -1;
+	if (store_state(&d, &st))
+		goto out;
+	/* The rename to .remove-<id>-gizlet-card is one block write. */
+	if (room_beside(d.apps, backup ? old_name : app, &room))
+		goto out;
+	if (backup)
+		room += dirblk_need(idlen + 5) - dirblk_need(idlen);
+	if (room < grow(idlen, strlen(trash))) {
+		gc_fail("unsupported", "the directory block that holds %s is too full to remove it safely",
+			app);
+		goto out;
+	}
+	if (check_atomic_room(d.store, "origins.json", 0))
+		goto out;
+	if (card_begin_write())
+		goto out;
+	/*
+	 * Library::remove's rename, then the origin goes, then the folder:
+	 * the handheld deletes the folder before it rewrites origins.json, so
+	 * an uninstall cut short there leaves the origin of an app that is
+	 * gone (which nothing reads); this way only a cut during the rewrite
+	 * does. Recovery deletes .remove-* either way.
+	 */
+	if (recover(&d, &st) ||
+	    (!d.store && fsx_mkdir(d.device, "store", 0700, 0, &d.store)) ||
+	    fsx_rename(d.apps, app, trash))
+		goto fail;
+	origins_remove(&st.origins, app);
+	if (write_origins(&d, &st.origins) || fsx_remove(d.apps, trash))
+		goto fail;
+	if (card_flush())
+		goto out;
+	*result = cJSON_CreateObject();
+	cJSON_AddBoolToObject(*result, "removed", 1);
+	rc = 0;
+	goto out;
+fail:
+	{
+		struct gc_error saved = gc_err;
+
+		gc_clear_error();
+		card_flush();
+		gc_err = saved;
+	}
+out:
+	origins_free(&st.origins);
+	free(old_name);
+	free(trash);
+	return rc;
+}

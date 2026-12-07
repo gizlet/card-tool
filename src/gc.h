@@ -16,7 +16,7 @@
 #include "ext2fs/ext2fs.h"
 #include "cJSON.h"
 
-#define GC_VERSION "0.1.2"
+#define GC_VERSION "0.2.0"
 #define GC_DATA_UUID "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
 
 #if defined(__GNUC__)
@@ -57,9 +57,93 @@ void gc_install_signal_handlers(void);
 int gc_check_stop(void);		/* -1 with "interrupted" once stopped */
 
 cJSON *gc_num(long long v);
+void gc_now(long long *sec, long *nsec);
 char *gc_strdup(const char *s);
 void *gc_xmalloc(size_t n);
 int gc_utf8_valid(const char *s, size_t len);
+
+/* ---- json.c: JSON as serde_json reads and writes it ---- */
+enum { JV_NULL, JV_BOOL, JV_NUM, JV_STR, JV_ARR, JV_OBJ };
+enum { JN_U64, JN_I64, JN_F64 };
+#define JS_LONE_SURROGATE 1		/* a \u escape of an unpaired surrogate */
+#define JS_BAD_UTF8 2			/* raw bytes that are not UTF-8 */
+#define JS_BAD_NUMBER 4			/* a number out of an f64's range */
+#define JS_TOO_DEEP 8			/* a container past serde_json's 127 */
+struct jv {
+	int type;
+	int boolean;
+	int numkind;
+	unsigned long long u;
+	long long i;
+	double f;
+	char *str;			/* NUL-terminated; len bytes */
+	size_t len;
+	int str_flags;
+	int ordered;			/* objects: written in this order */
+	size_t n;			/* arrays and objects */
+	struct jv **items;
+	struct jv **keys;		/* objects: JV_STR keys, in order */
+};
+struct sbuf {
+	char *s;
+	size_t len, cap;
+};
+struct jv *json_parse(const void *text, size_t len, char *err, size_t errlen);
+void json_free(struct jv *v);
+struct jv *json_copy(const struct jv *v);
+struct jv *json_new_string(const char *s);
+struct jv *json_new_stringn(const char *s, size_t len);
+struct jv *json_new_object(int ordered);
+void json_push(struct jv *obj, struct jv *key, struct jv *item);
+struct jv *json_get(const struct jv *obj, const char *key);	/* the last one */
+void json_normalize(struct jv *obj);	/* sorted, last of equal keys, ordered */
+struct jv *json_new_null(void);
+struct jv *json_new_u64(unsigned long long u);
+int json_is_string(const struct jv *v);	/* a string serde accepts as String */
+int json_key_is(const struct jv *key, const char *name);
+int json_valid_value(const struct jv *v);	/* deserializes as a serde_json Value */
+/* serde_json's output; objects as its Map orders them. */
+void json_out(struct sbuf *b, const struct jv *v, int pretty, int level);
+void json_out_members(struct sbuf *b, const struct jv *const *keys,
+		      const struct jv *const *items, size_t n, int pretty, int level);
+void sbuf_add(struct sbuf *b, const void *data, size_t n);
+void sbuf_free(struct sbuf *b);
+
+/* ---- ustr.c: strings as Rust's standard library treats them ---- */
+size_t utf8_next(const unsigned char *s, size_t len, unsigned long *cp);
+int uni_white_space(unsigned long c);
+/* str::trim: the White_Space characters at both ends dropped. */
+const char *rust_trim(const char *s, size_t len, size_t *out_len);
+/* str::to_lowercase (full mappings, final sigma). s is UTF-8. */
+char *rust_lowercase(const char *s);
+/* String::from_utf8_lossy */
+char *rust_lossy(const unsigned char *s, size_t len, size_t *out_len);
+int rust_eq_ignore_ascii_case(const char *a, const char *b);
+int rust_utf8_ok(const void *s, size_t len);	/* str::from_utf8 (NUL allowed) */
+
+/* ---- zip.c: packages, read as the launcher reads them ---- */
+struct src {
+	/* Bytes at off; *got < len only at the end of the source. */
+	int (*pread)(void *priv, unsigned long long off, void *buf, size_t len,
+		     size_t *got);
+	void *priv;
+	unsigned long long size;
+};
+struct zentry {
+	char *name;			/* without a directory's trailing '/' */
+	unsigned method;
+	unsigned long long compressed, size, local_offset;
+	int dir, executable;
+};
+struct zstream;
+int zip_entries(struct src *s, struct zentry **out, size_t *count);
+void zip_free_entries(struct zentry *e, size_t count);
+/* The entry's data, after its local header (whose name is checked when
+ * check_name), inflated; reads end where the launcher's reads end. */
+struct zstream *zip_stream(struct src *s, const struct zentry *e, int check_name);
+long long zip_read(struct zstream *z, void *buf, size_t len);
+void zip_close(struct zstream *z);
+const char *zip_name_problem(const char *name);	/* apps.rs name_problem */
 
 /* ---- options ---- */
 struct gc_options {
@@ -145,6 +229,8 @@ void host_free_list(struct host_entry *entries, size_t count);
 struct host_file *host_open_read(const char *path);
 struct host_file *host_create(const char *path);	/* must not exist */
 long long host_read(struct host_file *f, void *buf, size_t len);
+/* Bytes at off; *got < len only at the end of the file. */
+int host_pread(void *f, unsigned long long off, void *buf, size_t len, size_t *got);
 int host_write(struct host_file *f, const void *buf, size_t len);
 int host_close(struct host_file *f);
 int host_mkdir(const char *path);			/* must not exist */
@@ -194,6 +280,39 @@ int fsx_remove(ext2_ino_t dir, const char *name);	/* file or tree */
 int fsx_touch(ext2_ino_t dir);			/* mtime and ctime now */
 unsigned long long fsx_blocks_for(unsigned long long bytes);
 long long fsx_inode_mtime(const struct ext2_inode_large *inode);
+void fsx_inode_mtime_ns(const struct ext2_inode_large *inode, long long *sec, long *nsec);
+int fsx_set_mtime_ns(ext2_ino_t ino, long long *sec, long *nsec);
+int fsx_mkdir_at(ext2_ino_t parent, const char *name, int mode, long long mtime,
+		 ext2_ino_t *ino, blk64_t prefer);
+/* Links name in dir, in the block prefer when it has room (0: anywhere). */
+int fsx_link(ext2_ino_t dir, const char *name, ext2_ino_t ino, int ftype, blk64_t prefer);
+/* A new regular file of `size` bytes from read(), which returns what it
+ * read (less only at the end) or -1; hashed into sha when given. */
+int fsx_create(ext2_ino_t parent, const char *name, int mode,
+	       unsigned long long size, long long (*read)(void *, void *, size_t),
+	       void *priv, unsigned char sha[32], uint64_t *done, uint64_t total,
+	       const char *label, blk64_t prefer, ext2_ino_t *ino);
+/* The launcher's write_atomic: `<stem>.<pid>.tmp`, then renamed over name,
+ * the replacement one block write. Mode 0600. */
+int fsx_write_atomic(ext2_ino_t dir, const char *name, const void *data, size_t len);
+/* Random access to a regular file on the card. */
+struct fsx_reader;
+int fsx_reader_open(ext2_ino_t ino, struct fsx_reader **r);
+unsigned long long fsx_reader_size(struct fsx_reader *r);
+int fsx_reader_pread(void *r, unsigned long long off, void *buf, size_t len, size_t *got);
+void fsx_reader_close(struct fsx_reader *r);
+
+/* ---- dirblk.c: one directory block at a time ---- */
+unsigned dirblk_need(size_t name_len);		/* an entry's bytes */
+int dirblk_indexed(ext2_ino_t dir, int *indexed);
+int dirblk_list(ext2_ino_t dir, blk64_t **blocks, size_t *count);	/* leaf blocks */
+int dirblk_find(ext2_ino_t dir, const char *name, blk64_t *pblk, unsigned *room);
+int dirblk_largest_room(ext2_ino_t dir, blk64_t *pblk, unsigned *room);
+int dirblk_insert(ext2_ino_t dir, blk64_t pblk, const char *name, ext2_ino_t ino, int ftype);
+int dirblk_rename(ext2_ino_t dir, const char *from, const char *to);
+int dirblk_swap(ext2_ino_t dir, const char *a, const char *b);
+int dirblk_pick(ext2_ino_t dir, unsigned need, blk64_t *pblk);
+int dirblk_unindex(ext2_ino_t dir);
 
 /* ---- names.c ---- */
 char *names_nfc(const char *s);			/* NULL if invalid UTF-8 */
@@ -210,5 +329,10 @@ int op_get(const cJSON *args, cJSON **result);
 int op_put(const cJSON *args, cJSON **result);
 int op_rm(const cJSON *args, cJSON **result);
 int op_grow(const cJSON *args, cJSON **result);
+int op_install(const cJSON *args, cJSON **result);
+int op_uninstall(const cJSON *args, cJSON **result);
+/* The profile the handheld mounts next (device/boot-profile, else the
+ * oldest), as a new string, or NULL. */
+char *install_boot_profile(void);
 
 #endif /* GC_H */

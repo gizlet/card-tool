@@ -196,6 +196,44 @@ int gc_utf8_valid(const char *s, size_t len)
 	return 1;
 }
 
+/* The time, in nanoseconds, never the same twice in a process: every file
+ * gizlet-card writes gets its own modification time, as the launcher's
+ * install stamps (manifest.json's mtime) assume. */
+void gc_now(long long *sec, long *nsec)
+{
+	static long long last_s;
+	static long last_ns;
+	long long s;
+	long ns;
+#ifdef _WIN32
+	FILETIME ft;
+	unsigned long long t;
+
+	GetSystemTimePreciseAsFileTime(&ft);
+	t = (unsigned long long) ft.dwHighDateTime << 32 | ft.dwLowDateTime;
+	s = (long long) (t / 10000000ULL) - 11644473600LL;
+	ns = (long) (t % 10000000ULL) * 100;
+#else
+	struct timespec ts;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	s = (long long) ts.tv_sec;
+	ns = ts.tv_nsec;
+#endif
+	if (s < last_s || (s == last_s && ns <= last_ns)) {
+		s = last_s;
+		ns = last_ns + 1;
+		if (ns >= 1000000000L) {
+			s++;
+			ns = 0;
+		}
+	}
+	last_s = s;
+	last_ns = ns;
+	*sec = s;
+	*nsec = ns;
+}
+
 /* ---- progress ---- */
 
 static cJSON *progress_id;

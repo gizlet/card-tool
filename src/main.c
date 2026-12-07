@@ -22,9 +22,9 @@ static const char usage[] =
 	"       gizlet-card --version\n"
 	"\n"
 	"Reads and writes the ext4 data partition of a Gizlet OS card.\n"
-	"COMMAND is one of open, info, stage, check, ls, get, put, rm, close,\n"
-	"grow (whole disk, one-shot only) or serve (JSON requests on stdin, one\n"
-	"per line). See README.md for the protocol.\n";
+	"COMMAND is one of open, info, stage, install, uninstall, check, ls, get,\n"
+	"put, rm, close, grow (whole disk, one-shot only) or serve (JSON requests\n"
+	"on stdin, one per line). See README.md for the protocol.\n";
 
 static int dispatch(const char *op, const cJSON *args, cJSON **result, int serving)
 {
@@ -55,6 +55,10 @@ static int dispatch(const char *op, const cJSON *args, cJSON **result, int servi
 		return op_put(args, result);
 	if (!strcmp(op, "rm"))
 		return op_rm(args, result);
+	if (!strcmp(op, "install"))
+		return op_install(args, result);
+	if (!strcmp(op, "uninstall"))
+		return op_uninstall(args, result);
 	if (!strcmp(op, "close"))
 		return card_close(result);
 	return gc_fail("unsupported", "unknown operation %s", op);

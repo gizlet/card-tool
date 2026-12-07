@@ -98,6 +98,72 @@ def write_package(path, size):
     return sha256(path), size + 2
 
 
+def write_app_package(path, app, version):
+    """A .gzl the handheld installs: Unix modes, manifest.json, CHECKSUMS.
+    Returns its bytes, {path: (sha256, mode once installed)} and the bytes
+    of its files."""
+    files = {"bin/run": (b"#!/bin/sh\necho " + version.encode() + b"\n", 0o644),
+             "lib/data.bin": (os.urandom(300000), 0o600),
+             "tool": (b"tool", 0o755),
+             "docs/读我.txt": ("你好".encode(), 0o644),
+             "manifest.json": (json.dumps({"id": app, "name": "Smoke", "version": version,
+                                           "tier": "lite", "target": "aarch64-unknown-linux-gnu",
+                                           "entry": "bin/run"}).encode(), 0o644)}
+    sums = "".join(f"{hashlib.sha256(d).hexdigest()}  {n}\n" for n, (d, m) in files.items())
+    files["CHECKSUMS"] = (sums.encode(), 0o644)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        for n, (d, m) in files.items():
+            zi = zipfile.ZipInfo(n, date_time=(2026, 12, 7, 0, 0, 0))
+            zi.create_system = 3
+            zi.external_attr = (0o100000 | m) << 16
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(zi, d)
+    want = {n: [hashlib.sha256(d).hexdigest(), 0o755 if m & 0o111 or n == "bin/run" else 0o644]
+            for n, (d, m) in files.items()}
+    with open(path, "rb") as f:
+        return f.read(), want, sum(len(d) for d, m in files.values())
+
+
+def install_tests(card, work, summary):
+    """install and uninstall: apps straight into device/packages/apps."""
+    origin = {"repo": "github.com/gizlet/smoke", "repository_id": 1, "channel": "stable"}
+    summary["apps"], summary["removed_apps"], summary["origins"] = {}, [], {}
+    for app, version in (("io.gizlet.smoke-one", "1.0.0"), ("io.gizlet.smoke-two", "2.0.0")):
+        pkg = os.path.join(work, "apps", app + ".gzl")
+        data, want, _ = write_app_package(pkg, app, version)
+        r = card.run("install", {"app": app, "src": pkg, "size": len(data),
+                                 "sha256": hashlib.sha256(data).hexdigest(),
+                                 "origin": origin if app.endswith("one") else None, "favorite": True})
+        expect((r["id"], r["version"], r["files"], r["replaced"], r["starred"]) ==
+               (app, version, 6, None, True), f"install {app}: {r}")
+        summary["apps"][app] = want
+    summary["origins"]["io.gizlet.smoke-one"] = origin["repo"]
+    # An update, in serve, where the request number and the app's ID differ.
+    pkg = os.path.join(work, "apps", "one-1.1.0.gzl")
+    data, want, total = write_app_package(pkg, "io.gizlet.smoke-one", "1.1.0")
+    results, progress = card.serve([
+        {"op": "install", "app": "io.gizlet.smoke-one", "src": pkg, "size": len(data),
+         "sha256": hashlib.sha256(data).hexdigest(), "origin": origin},
+        {"op": "uninstall", "app": "io.gizlet.smoke-two"},
+        {"op": "uninstall", "app": "io.gizlet.smoke-two"},
+        {"op": "info"},
+    ])
+    expect((results[0]["id"], results[0]["replaced"]) == ("io.gizlet.smoke-one", "1.0.0"),
+           f"update: {results[0]}")
+    expect(results[1] == {"removed": True} and results[2] == {"removed": False},
+           f"uninstall: {results[1:3]}")
+    expect(progress, "install progress")
+    summary["apps"]["io.gizlet.smoke-one"] = want
+    del summary["apps"]["io.gizlet.smoke-two"]
+    summary["removed_apps"].append("io.gizlet.smoke-two")
+    pkgs = {p["id"]: p for p in results[3]["packages"]}
+    expect(set(pkgs) == {"io.gizlet.smoke-one"} and pkgs["io.gizlet.smoke-one"]["bytes"] == total,
+           f"info packages: {[(p['id'], p['bytes']) for p in pkgs.values()]}, {total} bytes expected")
+    expect(results[3]["boot_profile"] == PROFILE, f"boot_profile: {results[3]['boot_profile']}")
+    expect(results[3]["origins"]["io.gizlet.smoke-one"]["version"] == "1.1.0", "origin")
+
+
 def open_handle(device, write):
     """The device opened as Gizlet.FlashHelper opens a card, inheritable."""
     import ctypes
@@ -287,6 +353,8 @@ def main():
     summary["absent"].append(f"{HOME}/照片/sub")
     for bad in ("device", HOME + "/../apps", HOME, HOME + "/Case/link/inbox"):
         expect(card.run("rm", {"path": bad}, ok=False)["code"] == "forbidden", f"rm {bad}")
+
+    install_tests(card, work, summary)
 
     r = card.run("close")
     expect(r["check"]["ok"] is True, f"close: {r}")

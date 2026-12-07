@@ -34,6 +34,8 @@ static cJSON *read_json_at(const char *dir, const char *name)
 	return fsx_read_json(d, name, &present);
 }
 
+static unsigned long long tree_bytes(ext2_ino_t dir, int depth);
+
 static void add_packages(cJSON *list, const char *kind, const char *path)
 {
 	ext2_ino_t dir = find_dir(path);
@@ -64,6 +66,8 @@ static void add_packages(cJSON *list, const char *kind, const char *path)
 		cJSON_AddStringToObject(p, "kind", kind);
 		cJSON_AddStringToObject(p, "id", e[i].name);
 		cJSON_AddItemToObject(p, "manifest", manifest);
+		/* What an uninstall frees: apps.rs disk_size, every file's bytes. */
+		cJSON_AddItemToObject(p, "bytes", gc_num((long long) tree_bytes(e[i].ino, 0)));
 		cJSON_AddItemToArray(list, p);
 	}
 	fsx_free_list(e, n);
@@ -75,7 +79,7 @@ static unsigned long long tree_bytes(ext2_ino_t dir, int depth)
 	size_t n, i;
 	unsigned long long total = 0;
 
-	if (depth > 32 || fsx_list(dir, &e, &n)) {
+	if (depth > 1024 || fsx_list(dir, &e, &n)) {
 		gc_clear_error();
 		return 0;
 	}
@@ -389,6 +393,13 @@ int op_info(const cJSON *args, cJSON **result)
 	cJSON_AddItemToObject(r, "results", or_null(read_json_at("device/inbox", "results.json")));
 	cJSON_AddItemToObject(r, "inbox", inbox_list());
 	cJSON_AddItemToObject(r, "profiles", profiles_list());
+	{
+		char *boot = install_boot_profile();
+
+		cJSON_AddItemToObject(r, "boot_profile",
+				      boot ? cJSON_CreateString(boot) : cJSON_CreateNull());
+		free(boot);
+	}
 	*result = r;
 	return 0;
 }
