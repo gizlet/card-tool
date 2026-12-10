@@ -1856,7 +1856,8 @@ static long long zsrc_read(void *priv, void *buf, size_t len)
 }
 
 /* create_dir_all inside the staging folder: every part of rel (but the
- * last with file), 0700 as under the launcher's umask 077. */
+ * last with file), root's, readable by every app's user as the launcher
+ * leaves package folders. */
 static int make_dirs(ext2_ino_t root, const char *rel, int file, ext2_ino_t *out,
 		     const char **base)
 {
@@ -1880,7 +1881,7 @@ static int make_dirs(ext2_ino_t root, const char *rel, int file, ext2_ino_t *out
 			break;
 		}
 		if (r) {
-			if (fsx_mkdir(cur, part, 0700, 0, &next)) {
+			if (fsx_mkdir(cur, part, GC_PACKAGE_DIR_MODE, 0, &next)) {
 				rc = -1;
 				break;
 			}
@@ -1919,7 +1920,8 @@ static int unpack(struct pkg *pk, const struct manifest *m, ext2_ino_t stage)
 		}
 		if (make_dirs(stage, e->name, 1, &parent, &base))
 			return -1;
-		mode = e->executable || jv_eq(m->entry, e->name) ? 0755 : 0644;
+		mode = e->executable || jv_eq(m->entry, e->name) ?
+		       GC_PACKAGE_EXEC_MODE : GC_PACKAGE_FILE_MODE;
 		s.z = zip_stream(&pk->src, e, 1);
 		if (!s.z)
 			return -1;
@@ -2234,8 +2236,8 @@ static int install(const cJSON *args, cJSON **result)
 		goto fail;
 	/* 9. unpacking into the staging folder, its entry placed where it can
 	 * be renamed to <id> in one write */
-	if ((!d.packages && fsx_mkdir(d.device, "packages", 0700, 0, &d.packages)) ||
-	    (!d.apps && fsx_mkdir(d.packages, "apps", 0700, 0, &d.apps)))
+	if ((!d.packages && fsx_mkdir(d.device, "packages", GC_PACKAGES_MODE, 0, &d.packages)) ||
+	    (!d.apps && fsx_mkdir(d.packages, "apps", GC_PACKAGES_MODE, 0, &d.apps)))
 		goto fail;
 	if (dirblk_unindex(d.apps))
 		goto fail;
@@ -2243,7 +2245,7 @@ static int install(const cJSON *args, cJSON **result)
 			grow(idlen, idlen + 5), &blk))
 		goto fail;
 	staged = 1;
-	if (fsx_mkdir_at(d.apps, STAGING, 0700, 0, &stage, blk))
+	if (fsx_mkdir_at(d.apps, STAGING, GC_PACKAGE_DIR_MODE, 0, &stage, blk))
 		goto fail;
 	if (unpack(&pk, &m, stage) || stamp_new(stage, installed ? before : NULL))
 		goto fail;

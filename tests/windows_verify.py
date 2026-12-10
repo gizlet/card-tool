@@ -39,6 +39,15 @@ def main(disk, summary_path):
     tree = lib.ls_tree(disk, lib.HOME, off)
     for rel in summary["absent"]:
         lib.check(rel[len(lib.HOME) + 1:] not in tree, f"{rel} was removed")
+    # What put wrote, and the folders it made, are the home user's.
+    for rel in summary["files"]:
+        if not rel.startswith(lib.HOME + "/"):
+            continue
+        parts = rel[len(lib.HOME) + 1:].split("/")
+        for i in range(1, len(parts) + 1):
+            sub = "/".join(parts[:i])
+            want = lib.HOME_FILE_MODE if i == len(parts) else lib.HOME_DIR_MODE
+            lib.eq(tree[sub][:3], (want, lib.HOME_UID, lib.HOME_GID), f"owner and mode of {sub}")
     apps = lib.ls_tree(disk, "device/packages/apps", off)
     for app, files in summary.get("apps", {}).items():
         for rel, (digest, mode) in files.items():
@@ -46,7 +55,7 @@ def main(disk, summary_path):
             lib.eq((st[0], st[1], st[2]), (0o100000 | mode, 0, 0), f"{app}/{rel}")
             data = lib.cat(disk, f"/device/packages/apps/{app}/{rel}", off)
             lib.eq(hashlib.sha256(data).hexdigest(), digest, f"{app}/{rel}")
-        lib.eq(apps[app][0], 0o40700, f"{app} folder")
+        lib.eq(apps[app][0], 0o40755, f"{app} folder")
     for app in summary.get("removed_apps", []):
         lib.check(app not in apps, f"{app} was uninstalled")
     lib.check(not [n for n in apps if n.startswith(".")], f"no staging left: {sorted(apps)}")

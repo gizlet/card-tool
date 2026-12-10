@@ -30,6 +30,11 @@ FEATURES = ("none,has_journal,ext_attr,dir_index,filetype,meta_bg,extent,64bit,"
             "flex_bg,sparse_super,dir_nlink,extra_isize,metadata_csum")
 PROFILE = "0123456789abcdef"
 HOME = f"profiles/{PROFILE}/home"
+# What put writes there: the home user and group's (src/gc.h GC_HOME_*),
+# folders setgid 2770, files 0660.
+HOME_UID = HOME_GID = 1000
+HOME_DIR_MODE = 0o042770
+HOME_FILE_MODE = 0o100660
 P3_START = 688128  # sectors, as in the released image
 MiB = 1 << 20
 GiB = 1 << 30

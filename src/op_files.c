@@ -626,7 +626,8 @@ static int put_items(struct put_ctx *p, ext2_ino_t target)
 		if (!name)
 			return gc_fail("exists", "no free name for %s", it->name);
 		if (it->is_dir) {
-			rc = fsx_mkdir(parent, name, 0755, it->mtime, &it->ino);
+			rc = fsx_mkdir_owned(parent, name, GC_HOME_DIR_MODE, GC_HOME_UID, GC_HOME_GID,
+					     it->mtime, &it->ino);
 			free(name);
 			if (rc)
 				return -1;
@@ -637,7 +638,8 @@ static int put_items(struct put_ctx *p, ext2_ino_t target)
 		if (exists_in(parent, part))
 			rc = fsx_remove(parent, part);
 		if (!rc)
-			rc = fsx_write_from_host(parent, part, 0644, it->src, it->size,
+			rc = fsx_write_from_host(parent, part, GC_HOME_FILE_MODE, GC_HOME_UID,
+						 GC_HOME_GID, it->src, it->size,
 						 it->mtime, NULL, &p->done, p->total, name);
 		if (!rc)
 			rc = fsx_rename(parent, part, name);
