@@ -561,10 +561,11 @@ folder; a package installed from `device/inbox/`; two Store packages. The
 crash tests cut an update and an uninstall before each of their writes.
 
 Covered: every operation one-shot and in `serve`, the protocol's edge
-cases, the released image (open, check, stage, put, get, rm, close; only
-`device/inbox/` and the home folder change, partitions 1 and 2 stay
-byte-identical), journal replay (debugfs-made transactions with a revoke,
-and a kernel-mounted image on Linux) matched against e2fsck's replay,
+cases, the released image (grown to a larger disk, then open, check,
+stage, put, get, rm, close; only `device/inbox/` and the home folder
+change, partitions 1 and 2 stay byte-identical), journal replay
+(debugfs-made transactions with a revoke, and a kernel-mounted image on
+Linux) matched against e2fsck's replay,
 interrupted writes (valid flag cleared, process killed mid-copy, a session
 cut before each write), errors in the superblock and corrupt bitmaps, no
 space, path escapes and symbolic links, large files, deep and wide trees,

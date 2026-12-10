@@ -1228,6 +1228,12 @@ def test_real_image():
     eq(gc("check", dev=disk, offset=off), {"ok": True, "problems": []})
     info = gc("info", dev=disk, offset=off)
     eq(info["packages"], [])
+    # The released data partition (128 MiB in v0.6.4) is nearly all
+    # runtime: grown to the card first, as after writing the image.
+    with open(disk, "r+b") as f:
+        f.truncate(os.path.getsize(IMAGE) + 256 * MiB)
+    eq(gc("grow", dev=disk)["grown"], True)
+    check(gc("info", dev=disk, offset=off)["free_bytes"] > 128 * MiB, "room after grow")
     ini = path("profile.ini")
     with open(ini, "w") as f:
         f.write("name = Xiao Ming\ncreated = 1700000000\n")
@@ -1255,9 +1261,12 @@ def test_real_image():
     eq({k: v for k, v in after.items() if not k.startswith("inbox")}, runtime,
        "only device/inbox changed")
     eq(gc("info", dev=disk, offset=off)["plan"], plan_for(files, dirs))
-    # The boot and system partitions are untouched.
+    # The boot and system partitions are untouched; of the MBR, only
+    # partition 3's entry changed (grow).
     with open(IMAGE, "rb") as a, open(disk, "rb") as b:
-        eq(a.read(off) == b.read(off), True, "partitions 1 and 2 unchanged")
+        x, y = a.read(off), b.read(off)
+    eq(x[:446 + 32] == y[:446 + 32] and x[446 + 48:] == y[446 + 48:], True,
+       "partitions 1 and 2 unchanged")
     os.remove(disk)
 
 
