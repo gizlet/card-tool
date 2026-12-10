@@ -3,7 +3,7 @@
     GIZLET_REF=.../gizlet-cli GC_BIN=... E2FS_SBIN=... GC_WORK=... \\
         python3 tests/test_install.py [TEST-NAME-FILTER...]
 
-The reference is the CLI of the gizlet/os v0.5.1 launcher (`cargo build
+The reference is the CLI of the gizlet/os v0.6.4 launcher (`cargo build
 --bin gizlet-cli` in launcher/). Each case starts from one card image: the
 image gets the changes from gizlet-card, and a copy of its files (debugfs
 rdump) gets the same changes from `gizlet inbox apply`, run under umask 077
@@ -411,16 +411,20 @@ def test_origin_rules():
     v1 = write_pkg("or-1.gzl", package(app, "1.0.0"))
     pair.install(v1, app, "1.0.0", ORIGIN)
     v2 = write_pkg("or-2.gzl", package(app, "1.1.0", files=app_files("1.1.0", 5)))
-    # Another repository, or another repository at the same path: refused.
-    pair.install(v2, app, "1.1.0", dict(ORIGIN, repo="github.com/someone/else"), expect="origin")
-    pair.install(v2, app, "1.1.0", dict(ORIGIN, repository_id=1), expect="origin")
+    # Another repository, or another repository at the same path, replaces
+    # it, and its origin replaces the recorded one.
+    pair.install(v2, app, "1.1.0", dict(ORIGIN, repo="github.com/someone/else"))
     pair.compare()
+    eq(json.loads(origins_bytes(pair.ref))[app]["repo"], "github.com/someone/else", "origin replaced")
+    pair.install(v1, app, "1.0.0", dict(ORIGIN, repository_id=1))
+    pair.compare()
+    eq(json.loads(origins_bytes(pair.ref))[app]["repository_id"], 1, "renamed repository's origin")
     # A local package replaces it and drops its origin.
     pair.install(v2, app, "1.1.0", None)
     pair.compare()
     check(app not in json.loads(origins_bytes(pair.ref)), "origin dropped")
-    # Installed from a file: a Store package may not replace it.
-    pair.install(v1, app, "1.0.0", ORIGIN, expect="origin")
+    # Installed from a file: a Store package replaces it too.
+    pair.install(v1, app, "1.0.0", ORIGIN)
     pair.compare()
     # Not installed: any origin goes.
     pair.uninstall(app)

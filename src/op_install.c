@@ -2148,27 +2148,13 @@ static int install(const cJSON *args, cJSON **result)
 	if (store_state(&d, &st))
 		goto out;
 
-	/* 5. check_replace */
+	/* 5. The origin. An install replaces the app with its ID whatever it
+	 * came from (another repository, a renamed one or a file), as the
+	 * handheld's installer does since Gizlet OS 0.6.4: every profile keeps
+	 * its saves, and the new origin replaces the old record. */
 	if (r.has_origin) {
 		long i = origins_find(&st.origins, r.app);
 
-		if (installed) {
-			if (i < 0) {
-				gc_fail("origin", "%s is installed from a file, not from %s; uninstall it first",
-					r.app, r.repo);
-				goto out;
-			}
-			if (!jv_eq(st.origins.o[i].repo, r.repo)) {
-				gc_fail("origin", "%s is installed from %s, not %s; uninstall it first",
-					r.app, st.origins.o[i].repo->str, r.repo);
-				goto out;
-			}
-			if (st.origins.o[i].has_rid && st.origins.o[i].rid != r.rid) {
-				gc_fail("origin", "%s is now another repository than the one %s came from",
-					r.repo, r.app);
-				goto out;
-			}
-		}
 		/* What the Store and a newer launcher recorded stays, while the
 		 * repository does. */
 		neworigin.repo = json_new_string(r.repo);

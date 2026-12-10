@@ -113,7 +113,7 @@ time. Every response and progress event is one JSON line on stdout:
 | `checksum` | a host file's size or SHA-256 differs from the request, changed while it was copied, or read back wrong from the card; a package file that does not inflate to its size or match `CHECKSUMS` |
 | `target` | `install`: the package is built for a target the card's handheld does not run, or is a dynamically linked musl program |
 | `tier` | `install`: a `full`-tier package for a `lite` card |
-| `origin` | `install`: the installed app comes from another repository, or from a file |
+| `origin` | not given since 0.3.1, which replaces an app whatever it came from; 0.3.0 and earlier gave it for an installed app from another repository, or from a file |
 | `invalid` | malformed arguments, not a Gizlet data filesystem, a filesystem larger than its partition, a `--handle` that is not an open file or disk; a package the handheld refuses (its zip or manifest), or one that holds another app |
 | `io` | a read or write failed |
 
@@ -253,7 +253,7 @@ Progress covers hashing, copying and reading back.
 ```
 
 Installs or updates an app on the card, as the handheld's own installer
-does it: gizlet/os v0.5.1 `gizlet inbox apply`, which runs
+does it: gizlet/os v0.6.4 `gizlet inbox apply`, which runs
 `Store::install_local` and `Library::install_as` (`launcher/src/inbox.rs`,
 `store.rs`, `apps.rs`). It writes the same files through the same
 intermediate names, so if the write is cut short, the handheld's own
@@ -304,9 +304,11 @@ Every check runs before the first write; a refused install writes nothing.
    file exists (`invalid`); a musl entry with a program interpreter is
    refused (`target`).
 5. Not installed as a service, in `device/packages/services/` (`invalid`).
-6. With `origin`: an installed version (one whose manifest loads) must come
-   from the same `repo`, and the same `repository_id` when one is recorded;
-   one installed from a file, with no origin, is not replaced (`origin`).
+6. Nothing about where the installed version came from: an app with the
+   same ID from another `repo`, a new repository at a renamed one's path or
+   a file is replaced, as the handheld's own installer (Gizlet OS 0.6.4 and
+   later) replaces it. Every profile keeps its saves, and `origin`, when
+   given, replaces the recorded one.
 7. Space for every file and folder unpacked, with the old version still
    there (`no_space`).
 8. Room, in the directory blocks involved, for the renames below to be one
@@ -490,7 +492,7 @@ and the filesystem's blocks afterwards). The tests compare the result with
   `origins.json`, `pending.json` and `inbox-stars` are replaced by
   exchanging two entries' inodes in one block. `tests/test_install.py`
   stops `install` (an update) and `uninstall` before each of their writes,
-  runs `e2fsck -p`, then the gizlet/os v0.5.1 launcher's own recovery
+  runs `e2fsck -p`, then the gizlet/os v0.6.4 launcher's own recovery
   (`gizlet list`, `gizlet store updates`), and checks that the app and its
   origin are exactly the old ones or the new ones. (An uninstall cut while
   `origins.json` is rewritten leaves the origin of the removed app, which
@@ -549,7 +551,7 @@ are compared through `debugfs` listings and SHA-256.
 | `GC_TEST_LARGE_MB` | size of the large file (default 4200, past 4 GiB) |
 | `GC_TEST_MOUNT=1` | Linux with sudo: replay a journal the kernel left when a loop-mounted image was copied mid-use |
 | `GC_TEST_CRASH_STEP` | cut the crash test's session before every Nth write only |
-| `GIZLET_REF` | the reference for `install` and `uninstall`: `gizlet-cli` of the gizlet/os v0.5.1 launcher (`cargo build --bin gizlet-cli` in `launcher/`); without it those comparisons are skipped |
+| `GIZLET_REF` | the reference for `install` and `uninstall`: `gizlet-cli` of the gizlet/os v0.6.4 launcher (`cargo build --bin gizlet-cli` in `launcher/`); without it those comparisons are skipped |
 | `GC_STORE=1` | also install two packages downloaded from the Store (lights-on, rayui-gallery) |
 
 `tests/test_install.py` makes each change twice from one card image: with
@@ -586,7 +588,7 @@ from 128 MiB to 2 and 32 GiB, and `install` and `uninstall` (above).
 
 CI (`.github/workflows/ci.yml`): the Linux job builds, runs the suite with
 the released image and `GC_TEST_MOUNT=1`, builds the reference (gizlet/os
-v0.5.1's `gizlet-cli`, its cargo build cached) and runs
+v0.6.4's `gizlet-cli`, its cargo build cached) and runs
 `tests/test_install.py` against it as root with `GC_STORE=1`, cross-builds the Windows binary,
 checks its imports and makes a card image; the macOS job builds the
 universal binary and runs the suite with it; the Windows job (windows-2025)
