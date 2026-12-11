@@ -1215,7 +1215,8 @@ static char *tmp_name(const char *name)
  * `name`, so the replacement is one block write that exchanges the two
  * entries' inodes; the temporary name, holding the old file, then goes.
  */
-int fsx_write_atomic(ext2_ino_t dir, const char *name, const void *data, size_t len)
+int fsx_write_atomic_mode(ext2_ino_t dir, const char *name, int mode,
+			  const void *data, size_t len)
 {
 	struct mem_source m = { data, len, 0 };
 	struct ext2_inode_large inode;
@@ -1242,7 +1243,7 @@ int fsx_write_atomic(ext2_ino_t dir, const char *name, const void *data, size_t 
 		if (room < dirblk_need(strlen(tmp)))
 			blk = 0;
 	}
-	if (fsx_create(dir, tmp, 0600, len, mem_source, &m, NULL, NULL, 0, name, blk, &ino))
+	if (fsx_create(dir, tmp, mode, len, mem_source, &m, NULL, NULL, 0, name, blk, &ino))
 		goto out;
 	if (!have_old) {
 		rc = dirblk_rename(dir, tmp, name) || fsx_touch(dir) ? -1 : 0;
@@ -1267,6 +1268,11 @@ int fsx_write_atomic(ext2_ino_t dir, const char *name, const void *data, size_t 
 out:
 	free(tmp);
 	return rc;
+}
+
+int fsx_write_atomic(ext2_ino_t dir, const char *name, const void *data, size_t len)
+{
+	return fsx_write_atomic_mode(dir, name, 0600, data, len);
 }
 
 /* Sets the modification time; where the inode has no room for

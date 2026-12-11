@@ -59,11 +59,24 @@ def main(disk, summary_path):
     for app in summary.get("removed_apps", []):
         lib.check(app not in apps, f"{app} was uninstalled")
     lib.check(not [n for n in apps if n.startswith(".")], f"no staging left: {sorted(apps)}")
+    if "runtimes" in summary or summary.get("removed_runtimes"):
+        runtimes = lib.ls_tree(disk, "device/packages/runtimes", off)
+        for rt, files in summary.get("runtimes", {}).items():
+            for rel, (digest, mode) in files.items():
+                st = runtimes[f"{rt}/{rel}"]
+                lib.eq((st[0], st[1], st[2]), (0o100000 | mode, 0, 0), f"runtimes/{rt}/{rel}")
+                data = lib.cat(disk, f"/device/packages/runtimes/{rt}/{rel}", off)
+                lib.eq(hashlib.sha256(data).hexdigest(), digest, f"runtimes/{rt}/{rel}")
+            lib.eq(runtimes[rt][0], 0o40755, f"runtime {rt} folder")
+        for rt in summary.get("removed_runtimes", []):
+            lib.check(rt not in runtimes, f"runtime {rt} was removed")
+        lib.check(not [n for n in runtimes if n.startswith(".")], f"no runtime staging left: {sorted(runtimes)}")
     if summary.get("origins"):
         origins = json.loads(lib.cat(disk, "/device/store/origins.json", off))
         for app, repo in summary["origins"].items():
             lib.eq(origins[app]["repo"], repo, f"origin of {app}")
         lib.check(not set(summary["removed_apps"]) & set(origins), "no origin for removed apps")
+        lib.check(not set(summary.get("removed_runtimes", [])) & set(origins), "no origin for runtimes")
         stars = lib.cat(disk, f"/profiles/{lib.PROFILE}/launcher/inbox-stars", off)
         lib.eq(stars, b"io.gizlet.smoke-one\nio.gizlet.smoke-two\n", "inbox-stars")
     for name, (mode, uid, gid, size) in lib.ls_tree(disk, "device/inbox", off).items():

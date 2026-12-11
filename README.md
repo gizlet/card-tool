@@ -161,7 +161,8 @@ reserve (2% of the blocks, at most 4096).
 
 ```json
 {"free_bytes":N,
- "packages":[{"kind":"app","id":"io.gizlet.hello","manifest":{...},"bytes":N}],
+ "packages":[{"kind":"app","id":"io.gizlet.hello","manifest":{...},"bytes":N},
+             {"kind":"runtime","id":"io.gizlet.rt","manifest":{...},"bytes":N,"origin":{...},"dependents":["io.gizlet.hello"]}],
  "origins":{...},
  "info":{...} | null,
  "plan":{...} | null,
@@ -173,11 +174,15 @@ reserve (2% of the blocks, at most 4096).
  "boot_profile":"0123456789abcdef" | null}
 ```
 
-- `packages`: every `device/packages/apps/<id>/` and
-  `device/packages/services/<id>/` directory whose `manifest.json` parses as
-  a JSON object, in name order, apps first; `manifest` is that file as is;
+- `packages`: every `device/packages/apps/<id>/`,
+  `device/packages/services/<id>/`, and `device/packages/runtimes/<id>/`
+  directory whose `manifest.json` parses as a JSON object, in name order,
+  apps then services then runtimes; `manifest` is that file as is;
   `bytes` the size of every file in the folder (what uninstalling frees).
-- `origins`: `device/store/origins.json`, or `{}`.
+  A runtime package also carries `dependents` (sorted IDs of installed apps
+  and services that reference it directly or transitively) and, when
+  `origin.json` exists inside its folder, `origin`.
+- `origins`: `device/store/origins.json` (apps and services), or `{}`.
 - `info`, `plan`, `results`: `device/info.json`,
   `device/inbox/plan.json`, `device/inbox/results.json`, or `null` when
   missing or not JSON.
@@ -252,24 +257,27 @@ Progress covers hashing, copying and reading back.
  "favorite": true}
 ```
 
-Installs or updates an app on the card, as the handheld's own installer
-does it: gizlet/os v0.6.4 `gizlet inbox apply`, which runs
-`Store::install_local` and `Library::install_as` (`launcher/src/inbox.rs`,
-`store.rs`, `apps.rs`). It writes the same files through the same
-intermediate names, so if the write is cut short, the handheld's own
-recovery finishes it at the next start: the app is then exactly the old
-version or the new one, with the matching origin.
+Installs or updates an app or runtime (`kind = "runtime"` in Schema 3) on
+the card, as the handheld's own installer does it: gizlet/os v0.7.2
+`gizlet inbox apply`, which runs `Store::install_local` and
+`Library::install_as` (`launcher/src/inbox.rs`, `store.rs`, `apps.rs`).
+It writes the same files through the same intermediate names, so if the
+write is cut short, the handheld's own recovery finishes it at the next
+start: the package is then exactly the old version or the new one, with
+the matching origin.
 
-- `app`: the app's ID. (Not `id`: in `serve` the request's `id` is its
+- `app`: the package's ID. (Not `id`: in `serve` the request's `id` is its
   number.)
 - `src`: the package on the computer; or `inbox` instead: the name of a
   package already in `device/inbox/`, which stays there (the next `stage`
   drops it from the plan).
 - `size`, `sha256`: the package's (hex in either case; the origin records
   it in lower case).
-- `origin`: the Store repository it comes from (`channel` `stable` or
-  `dev`), or `null` (or left out) for a package from a file.
-- `favorite`: star it on Home (left out: `false`).
+- `origin`: the Store repository it comes from (`repo` `github.com/<owner>/<repo>`
+  or `gizlet.io/<owner>/<slug>`, optional `repository_id`, optional `tag` /
+  `category`, `channel` `stable` or `dev`), or `null` (or left out) for a
+  package from a file.
+- `favorite`: star an app on Home (left out: `false`; ignored for runtimes).
 
 Result: `{"id":"io.gizlet.hello","version":"1.0.0","files":N,"bytes":N,"replaced":"0.9.0"|null,"starred":bool}`:
 the files unpacked and their bytes, the version it replaced (`null` when
@@ -291,24 +299,31 @@ Every check runs before the first write; a refused install writes nothing.
    Rust's `to_lowercase`; no file that is also a folder (ASCII case
    ignored); at most 8 GiB unpacked; a `manifest.json` of at most 64 KiB
    and a `CHECKSUMS` of at most 4 MiB.
-3. `manifest.json`, as `Manifest::parse` reads it (serde_json): its `id` is
-   `app` (`invalid`); a service is `unsupported` (services still go through
-   the inbox); its `target` must run on the card (`target`): the first of
-   `device/info.json`'s `targets`, `aarch64-unknown-linux-gnu` without one,
-   or a static musl build for the same CPU; tier `full` needs a `full` card
-   (`tier`; `device/info.json`'s `tier`, `lite` without one).
+3. `manifest.json`, as `Manifest::parse` reads it (serde_json; schemas 1, 2
+   and 3, kinds `app`, `service`, and `runtime`): its `id` is `app` (`invalid`);
+   a service is `unsupported` (services still go through the inbox); runtimes
+   must declare `rootfs` and may omit `entry`; schema 3 apps with `runner`
+   may omit `entry`; `payload` and `mount_names` components are validated;
+   `runner` and `runtimes` dependencies are validated; its `target` must run
+   on the card (`target`): the first of `device/info.json`'s `targets`,
+   `aarch64-unknown-linux-gnu` without one, or a static musl build for the
+   same CPU; tier `full` needs a `full` card (`tier`; `device/info.json`'s
+   `tier`, `lite` without one).
 4. Every file, inflated and hashed as unpacking would: each local header
    names its entry (`invalid`), each file inflates to exactly its size
    (`checksum`), and `CHECKSUMS` (`<hex>  <path>` lines, every file but
-   itself listed once) matches them (`checksum`); the manifest's entry
-   file exists (`invalid`); a musl entry with a program interpreter is
-   refused (`target`).
-5. Not installed as a service, in `device/packages/services/` (`invalid`).
-6. Nothing about where the installed version came from: an app with the
-   same ID from another `repo`, a new repository at a renamed one's path or
-   a file is replaced, as the handheld's own installer (Gizlet OS 0.6.4 and
-   later) replaces it. Every profile keeps its saves, and `origin`, when
-   given, replaces the recorded one.
+   itself listed once) matches them (`checksum`); `rootfs` and `payload`
+   (when declared) exist as files in the package (`invalid`); when `entry`
+   is given for a non-runtime without `payload`, the entry file exists
+   (`invalid`); a musl entry file present in the package with a program
+   interpreter is refused (`target`).
+5. Not installed as another kind in `device/packages/{apps,services,runtimes}/`
+   (`invalid`).
+6. Nothing about where the installed version came from: an app or runtime
+   with the same ID from another `repo`, a new repository at a renamed one's
+   path or a file is replaced, as the handheld's own installer (Gizlet OS
+   0.6.4 and later) replaces it. Every profile keeps its saves, and
+   `origin`, when given, replaces the recorded one.
 7. Space for every file and folder unpacked, with the old version still
    there (`no_space`).
 8. Room, in the directory blocks involved, for the renames below to be one
@@ -316,41 +331,44 @@ Every check runs before the first write; a refused install writes nothing.
 
 Then, with the valid flag cleared:
 
-1. Recovery, as `Library::recover` does it for `device/packages/apps/`
-   (`.install-*` and `.remove-*` deleted; `.old-<id>` deleted beside
-   `<id>`, else renamed back) and as `Store::recover` does it for
-   `device/store/pending.json` (the origin it names recorded if that app's
-   install stamp changed, then the file deleted). Services are left to the
-   handheld.
-2. `device/store/pending.json`: `{"id","origin","before"}`, the origin the
-   app takes once installed and the install stamp of the version installed
-   now (`"<secs>.<nanos>"`, its `manifest.json`'s mtime), or `null`.
-3. The package unpacked into `device/packages/apps/.install-gizlet-card`,
+1. Recovery, as `Library::recover` does it for `device/packages/apps/` and
+   `device/packages/runtimes/` (`.install-*` and `.remove-*` deleted;
+   `.old-<id>` deleted beside `<id>`, else renamed back) and as `Store::recover`
+   does it for `device/store/pending.json` (the origin it names recorded if
+   that package's install stamp changed — into `origins.json` for apps and
+   services or `runtimes/<id>/origin.json` for runtimes — then the file
+   deleted). Services are left to the handheld.
+2. `device/store/pending.json`: `{"id","origin","before","runtime"}`, the
+   origin the package takes once installed, the install stamp of the version
+   installed now (`"<secs>.<nanos>"`, its `manifest.json`'s mtime) or `null`,
+   and whether the package is a runtime.
+3. The package unpacked into `device/packages/{apps,runtimes}/.install-gizlet-card`,
    each file's SHA-256 checked again as it is written (`checksum`, and the
    folder deleted).
 4. `<id>` renamed to `.old-<id>`, the staging folder renamed to `<id>`,
    `.old-<id>` deleted.
-5. `device/store/origins.json`: `<id>`'s origin set (`repo`, the previous
-   origin's `category` and unknown fields when the repository is the same,
-   `repository_id`, `version`, `tag` `v<version>`, `sha256`, `channel`), or
-   removed for a package from a file; written only when it has or had one.
-   Then `pending.json` deleted.
-6. With `favorite`, `<id>` added once to `inbox-stars` in
+5. For apps, `device/store/origins.json`: `<id>`'s origin set (`repo`, the
+   previous origin's `category` and unknown fields when the repository is the
+   same, `repository_id`, `version`, `tag` `v<version>`, `sha256`, `channel`),
+   or removed for a package from a file; written only when it has or had one.
+   For runtimes, `device/packages/runtimes/<id>/origin.json` written with
+   mode 0644 (or removed for a local package). Then `pending.json` deleted.
+6. With `favorite` (for apps), `<id>` added once to `inbox-stars` in
    `profiles/<p>/launcher/`, `<p>` being `boot_profile` (see `info`), or
    in `device/` when the card has no profile.
 
 The package's folders are created 0755, files 0755 when the zip's mode
-has an execute bit (the manifest's entry always) and 0644 otherwise,
-`device/packages/` and `device/packages/apps/`, when the card has none
-yet, 0711, `device/store/` and `profiles/<p>/launcher/` 0700, and
-`origins.json`, `pending.json` and `inbox-stars` 0600, all root's: what
-the installer of a Gizlet OS where apps no longer run as root leaves
-(older ones leave package folders 0700, which a newer one changes at
-boot). No user ID is allocated and no save folder made; the handheld does
-both at its next boot. JSON is written as
-serde_json writes it (`origins.json` pretty-printed, sorted by ID, each
-origin's fields in order then unknown ones sorted; `pending.json`
-compact), and the files above are replaced as the launcher's
+has an execute bit (the manifest's entry always when present) and 0644
+otherwise, `device/packages/`, `device/packages/apps/` and
+`device/packages/runtimes/`, when the card has none yet, 0711,
+`device/store/` and `profiles/<p>/launcher/` 0700, `origins.json`,
+`pending.json` and `inbox-stars` 0600, and runtime `origin.json` 0644, all
+root's: what the installer of a Gizlet OS where apps no longer run as root
+leaves (older ones leave package folders 0700, which a newer one changes
+at boot). No user ID is allocated and no save folder made; the handheld
+does both at its next boot. JSON is written as serde_json writes it
+(`origins.json` and runtime `origin.json` pretty-printed, sorted keys;
+`pending.json` compact), and the files above are replaced as the launcher's
 `write_atomic` replaces them (`<stem>.<pid>.tmp`, then renamed over).
 Times are the current time to the nanosecond; the new `manifest.json`'s
 mtime, the install stamp, is moved forward by 1 ns if it would equal the
@@ -358,13 +376,18 @@ old one's.
 
 ### `uninstall`
 
-`{"app":"io.gizlet.hello"}` → `{"removed":true}`, or `{"removed":false}`
-when it is not installed (nothing written). A service is `unsupported`;
-an app whose manifest does not load is `invalid` (the handheld's
-`gizlet uninstall` cannot remove it either). After the recovery above, the
-app's folder is renamed to `.remove-<id>-gizlet-card`, `origins.json` is
-written without `<id>` (created as `{}` when missing), and the folder is
-deleted. The data each profile keeps for the app
+`{"app":"io.gizlet.hello"}` (with optional `"kind":"app"|"runtime"`) →
+`{"removed":true}` (plus `"gc_runtimes":[...]` when uninstalling an app
+garbage-collects newly unreferenced runtimes), or `{"removed":false}` when
+it is not installed (nothing written). A service is `unsupported`; a
+runtime still referenced (directly or transitively) by any installed app or
+service is `invalid`; a package whose manifest does not load is `invalid`
+(the handheld's `gizlet uninstall` cannot remove it either). After the
+recovery above, the package's folder is renamed to `.remove-<id>-gizlet-card`,
+for apps `origins.json` is written without `<id>` (created as `{}` when
+missing), the folder is deleted, and for apps any runtimes under
+`device/packages/runtimes/` no longer reachable from remaining apps or
+services are removed the same way. The data each profile keeps for the app
 (`profiles/*/apps/<id>/`) stays, as on the handheld.
 
 ### `check`
@@ -492,7 +515,7 @@ and the filesystem's blocks afterwards). The tests compare the result with
   `origins.json`, `pending.json` and `inbox-stars` are replaced by
   exchanging two entries' inodes in one block. `tests/test_install.py`
   stops `install` (an update) and `uninstall` before each of their writes,
-  runs `e2fsck -p`, then the gizlet/os v0.6.4 launcher's own recovery
+  runs `e2fsck -p`, then the gizlet/os v0.7.2 launcher's own recovery
   (`gizlet list`, `gizlet store updates`), and checks that the app and its
   origin are exactly the old ones or the new ones. (An uninstall cut while
   `origins.json` is rewritten leaves the origin of the removed app, which
@@ -551,7 +574,7 @@ are compared through `debugfs` listings and SHA-256.
 | `GC_TEST_LARGE_MB` | size of the large file (default 4200, past 4 GiB) |
 | `GC_TEST_MOUNT=1` | Linux with sudo: replay a journal the kernel left when a loop-mounted image was copied mid-use |
 | `GC_TEST_CRASH_STEP` | cut the crash test's session before every Nth write only |
-| `GIZLET_REF` | the reference for `install` and `uninstall`: `gizlet-cli` of the gizlet/os v0.6.4 launcher (`cargo build --bin gizlet-cli` in `launcher/`); without it those comparisons are skipped |
+| `GIZLET_REF` | the reference for `install` and `uninstall`: `gizlet-cli` of the gizlet/os v0.7.2 launcher (`cargo build --bin gizlet-cli` in `launcher/`); without it those comparisons are skipped |
 | `GC_STORE=1` | also install two packages downloaded from the Store (lights-on, rayui-gallery) |
 
 `tests/test_install.py` makes each change twice from one card image: with
@@ -559,19 +582,20 @@ gizlet-card on the image, and with the reference's `gizlet inbox apply`
 (under `umask 077`, `GIZLET_TARGET=aarch64-unknown-linux-gnu`) on a copy of
 its files (`debugfs rdump`, with the manifests' nanosecond mtimes put
 back), then requires the same tree: paths, contents, modes and, run as
-root, owners (lock files, `*.tmp`, `device/info.json` and the inbox's own
-files aside). v0.5.1 makes every folder 0700, so the reference's
-package folders are compared as 0755 and `device/packages/` and its
-`apps/` as 0711, the modes above. Cases: installs, updates and
-uninstalls with and without an origin and with stars; the origin rules;
+root, owners (lock files, `*.tmp`, `device/info.json`, `device/cache/`, and
+the inbox's own files aside). v0.5.1 makes every folder 0700, so the
+reference's package folders are compared as 0755 and `device/packages/`,
+`apps/` and `runtimes/` as 0711, the modes above. Cases: installs, updates
+and uninstalls with and without an origin and with stars; the origin rules;
 `origins.json` with unknown
 fields, floats at serde_json's edges and an unparseable file; recovery of
 a card cut mid-install (`.old-<id>`, `pending.json` in its sequence form,
 stray staging folders); packages with every mode, folder and compression
-variant; 58 packages both refuse, one per zip, `CHECKSUMS` and manifest
-rule; the boot profile and the stars file rules; an indexed (htree) apps
+variant; 65 packages both refuse, one per zip, `CHECKSUMS` and manifest
+rule; Schema 3 runtimes, origins, cross-kind conflicts, and refcount GC;
+the boot profile and the stars file rules; an indexed (htree) apps
 folder; a package installed from `device/inbox/`; two Store packages. The
-crash tests cut an update and an uninstall before each of their writes.
+crash tests cut an app update, a runtime update, and an uninstall before each of their writes.
 
 Covered: every operation one-shot and in `serve`, the protocol's edge
 cases, the released image (grown to a larger disk, then open, check,
@@ -588,7 +612,7 @@ from 128 MiB to 2 and 32 GiB, and `install` and `uninstall` (above).
 
 CI (`.github/workflows/ci.yml`): the Linux job builds, runs the suite with
 the released image and `GC_TEST_MOUNT=1`, builds the reference (gizlet/os
-v0.6.4's `gizlet-cli`, its cargo build cached) and runs
+v0.7.2's `gizlet-cli`, its cargo build cached) and runs
 `tests/test_install.py` against it as root with `GC_STORE=1`, cross-builds the Windows binary,
 checks its imports and makes a card image; the macOS job builds the
 universal binary and runs the suite with it; the Windows job (windows-2025)

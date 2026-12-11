@@ -3,7 +3,7 @@
     GIZLET_REF=.../gizlet-cli GC_BIN=... E2FS_SBIN=... GC_WORK=... \\
         python3 tests/test_install.py [TEST-NAME-FILTER...]
 
-The reference is the CLI of the gizlet/os v0.6.4 launcher (`cargo build
+The reference is the CLI of the gizlet/os v0.7.2 launcher (`cargo build
 --bin gizlet-cli` in launcher/). Each case starts from one card image: the
 image gets the changes from gizlet-card, and a copy of its files (debugfs
 rdump) gets the same changes from `gizlet inbox apply`, run under umask 077
@@ -40,6 +40,7 @@ STORE = os.environ.get("GC_STORE") == "1"
 TARGET = "aarch64-unknown-linux-gnu"
 PROFILE = lib.PROFILE
 APPS = "device/packages/apps"
+RUNTIMES = "device/packages/runtimes"
 
 
 def sha(b):
@@ -114,8 +115,9 @@ def zip_bytes(entries, eocd=None):
 
 
 def manifest(app, version="1.0.0", target=TARGET, tier="lite", entry="bin/run", **more):
-    m = {"id": app, "name": f"Test {app}", "version": version, "tier": tier,
-         "target": target, "entry": entry}
+    m = {"id": app, "name": f"Test {app}", "version": version, "tier": tier, "target": target}
+    if entry is not None:
+        m["entry"] = entry
     m.update(more)
     return json.dumps(m).encode()
 
@@ -214,32 +216,37 @@ def rdump(img, dest):
 def restore_mtimes(img, dest):
     """rdump sets whole seconds; the install stamp is the manifest's mtime
     to the nanosecond, as the handheld's stat(2) reads it."""
-    apps = os.path.join(dest, APPS)
-    names = sorted(n for n in os.listdir(apps) if os.path.isfile(os.path.join(apps, n, "manifest.json"))
-                   and not os.path.islink(os.path.join(apps, n, "manifest.json"))) \
-        if os.path.isdir(apps) else []
-    if not names:
-        return
-    out = lib.debugfs(img, [f'stat "/{APPS}/{n}/manifest.json"' for n in names])
-    times = re.findall(r"^\s*mtime: 0x([0-9a-f]+)(?::([0-9a-f]+))? --", out, re.M)
-    eq(len(times), len(names), "mtimes")
-    for n, (lo, extra) in zip(names, times):
-        sec = struct.unpack("<i", struct.pack("<I", int(lo, 16)))[0]
-        ns = 0
-        if extra:
-            sec += (int(extra, 16) & 3) << 32
-            ns = int(extra, 16) >> 2
-        p = os.path.join(apps, n, "manifest.json")
-        os.utime(p, ns=(os.stat(p).st_atime_ns, sec * 10**9 + ns), follow_symlinks=False)
+    for folder in (APPS, RUNTIMES):
+        root = os.path.join(dest, folder)
+        names = sorted(n for n in os.listdir(root)
+                       if os.path.isfile(os.path.join(root, n, "manifest.json"))
+                       and not os.path.islink(os.path.join(root, n, "manifest.json"))) \
+            if os.path.isdir(root) else []
+        if not names:
+            continue
+        out = lib.debugfs(img, [f'stat "/{folder}/{n}/manifest.json"' for n in names])
+        times = re.findall(r"^\s*mtime: 0x([0-9a-f]+)(?::([0-9a-f]+))? --", out, re.M)
+        eq(len(times), len(names), f"{folder} mtimes")
+        for n, (lo, extra) in zip(names, times):
+            sec = struct.unpack("<i", struct.pack("<I", int(lo, 16)))[0]
+            ns = 0
+            if extra:
+                sec += (int(extra, 16) & 3) << 32
+                ns = int(extra, 16) >> 2
+            p = os.path.join(root, n, "manifest.json")
+            os.utime(p, ns=(os.stat(p).st_atime_ns, sec * 10**9 + ns), follow_symlinks=False)
 
 
 def ignored(rel):
     base = rel.rsplit("/", 1)[-1]
     return (rel in ("device/info.json", "device/store/inbox-names.json", f"{APPS}/.lock",
-                    "device/store/.lock", "device/packages/services/.lock", "profiles/.lock")
+                    f"{RUNTIMES}/.lock", "device/store/.lock", "device/packages/services/.lock",
+                    "profiles/.lock")
             or rel == "device/inbox" or rel.startswith("device/inbox/")
+            or rel == "device/cache" or rel.startswith("device/cache/")
             or rel.startswith("device/store/inbox-run")
-            or rel.startswith(f"{APPS}/.running-") or base.endswith(".tmp"))
+            or rel.startswith(f"{APPS}/.running-") or rel.startswith(f"{RUNTIMES}/.running-")
+            or base.endswith(".tmp"))
 
 
 def host_tree(root, skip=()):
@@ -269,14 +276,14 @@ PACKAGE_DIR_MODE = 0o755
 
 def no_root_modes(tree):
     """The reference's tree with the folders it made under umask 077 given
-    the modes the no-root installer gives them: device/packages/ and its
-    apps/ 0711, package folders and theirs 0755."""
+    the modes the no-root installer gives them: device/packages/, apps/ and
+    runtimes/ 0711, package folders and theirs 0755."""
     out = {}
     for rel, v in tree.items():
         if v[0] == "dir" and v[1] == oct(0o700):
-            if rel in ("device/packages", APPS):
+            if rel in ("device/packages", APPS, RUNTIMES):
                 v = (v[0], oct(PACKAGES_MODE)) + v[2:]
-            elif rel.startswith(APPS + "/"):
+            elif rel.startswith(APPS + "/") or rel.startswith(RUNTIMES + "/"):
                 v = (v[0], oct(PACKAGE_DIR_MODE)) + v[2:]
         out[rel] = v
     return out
@@ -314,7 +321,7 @@ class Pair:
         self.ref = rdump(img, lib.path(name + "-ref"))
 
     def install(self, pkg_path, app, version="1.0.0", origin=None, favorite=False,
-                expect=True, inbox=None):
+                expect=True, inbox=None, kind="app"):
         """expect: True, or the error code gizlet-card must give (the
         reference must reject the change too)."""
         data = open(pkg_path, "rb").read()
@@ -325,7 +332,7 @@ class Pair:
         else:
             args["src"] = pkg_path
         ours = lib.gc("install", args, dev=self.img, ok=expect)
-        change = {"op": "install", "id": app, "kind": "app", "file": inbox or "p.gzl",
+        change = {"op": "install", "id": app, "kind": kind, "file": inbox or "p.gzl",
                   "version": version, "size": len(data), "sha256": sha(data),
                   "favorite": favorite}
         if origin:
@@ -335,11 +342,17 @@ class Pair:
         eq(theirs[0]["status"], want, f"reference outcome for {app} ({theirs[0]})")
         return ours, theirs[0]
 
-    def uninstall(self, app, removed=True):
-        ours = lib.gc("uninstall", {"app": app}, dev=self.img)
-        eq(ours, {"removed": removed}, "uninstall result")
-        theirs = self.apply([{"op": "uninstall", "id": app, "kind": "app"}], {})
-        eq(theirs[0]["status"], "done", f"reference uninstall ({theirs[0]})")
+    def uninstall(self, app, removed=True, kind="app", gc_runtimes=None, expect=True):
+        ours = lib.gc("uninstall", {"app": app, "kind": kind} if kind != "app" else {"app": app},
+                      dev=self.img, ok=expect)
+        if expect is True:
+            want_ours = {"removed": removed}
+            if gc_runtimes:
+                want_ours["gc_runtimes"] = gc_runtimes
+            eq(ours, want_ours, "uninstall result")
+        theirs = self.apply([{"op": "uninstall", "id": app, "kind": kind}], {})
+        want = "done" if expect is True else "rejected"
+        eq(theirs[0]["status"], want, f"reference uninstall ({theirs[0]})")
         return ours
 
     def apply(self, changes, files):
@@ -626,6 +639,7 @@ def bad_packages():
         ("an array", package(app, mf=b"[" + manifest(app) + b"]"), "invalid"),
         ("runtime 2", package(app, mf=manifest(app, runtime=2)), "invalid"),
         ("schema 2 without kind", package(app, mf=manifest(app, schema=2)), "invalid"),
+        ("schema 3 without kind", package(app, mf=manifest(app, schema=3)), "invalid"),
         ("schema 1 service", package(app, mf=manifest(app, kind="service")), "invalid"),
         ("blank name", package(app, mf=manifest(app, name=" 　\t")), "invalid"),
         ("entry outside", package(app, entry="../run"), "invalid"),
@@ -638,6 +652,12 @@ def bad_packages():
         ("full tier", package(app, tier="full"), "tier"),
         ("dynamic musl", package(app, files=[dict(name="bin/run", data=elf(True), mode=0o100755)],
                                  target="aarch64-unknown-linux-musl"), "target"),
+        ("missing payload file", package(app, schema=3, kind="app", runner="io.test.rt", payload="missing.sqfs"), "invalid"),
+        ("payload with slash", package(app, schema=3, kind="app", payload="sub/p.sqfs"), "invalid"),
+        ("mount_names with slash", package(app, schema=3, kind="app", mount_names=["sub/m.sqfs"]), "invalid"),
+        ("runner with dotdot", package(app, schema=3, kind="app", runner="../bad"), "invalid"),
+        ("runtimes with leading slash", package(app, schema=3, kind="app", runtimes=["/abs/path"]), "invalid"),
+        ("capabilities on app", package(app, schema=3, kind="app", capabilities=["CAP_NET_ADMIN"]), "invalid"),
     ]
     return [(label, app, data, code) for label, data, code in out]
 
@@ -951,13 +971,14 @@ def test_folder_modes():
 # ---- crash ----
 
 def ref_state(img, name):
-    """The card after e2fsck -p and the handheld's recovery: apps and origins."""
+    """The card after e2fsck -p and the handheld's recovery: apps, runtimes and origins."""
     prefix = rdump(img, lib.path(name))
     run_ref(prefix, ["list"])
     run_ref(prefix, ["store", "updates"], check_rc=False)
     tree = {k: v for k, v in host_tree(prefix).items()
-            if k.startswith(APPS + "/") and not k.startswith(f"{APPS}/.install-")}
-    left = [k for k in host_tree(prefix) if k.startswith(f"{APPS}/.")]
+            if ((k.startswith(APPS + "/") and not k.startswith(f"{APPS}/.install-")) or
+                (k.startswith(RUNTIMES + "/") and not k.startswith(f"{RUNTIMES}/.install-")))}
+    left = [k for k in host_tree(prefix) if k.startswith(f"{APPS}/.") or k.startswith(f"{RUNTIMES}/.")]
     return tree, origins_bytes(prefix), left, os.path.exists(os.path.join(prefix, "device/store/pending.json"))
 
 
@@ -1019,6 +1040,205 @@ def test_crash_install():
     n, counts = crash_run(base, ("install", {"app": "io.test.crash", "src": p2, "size": len(v2),
                                              "sha256": sha(v2), "origin": dict(ORIGIN, channel="dev"),
                                              "favorite": True}), "cr")
+    return f"{n} writes, cut before each: old {counts['old']}, new {counts['new']}"
+
+
+@test
+def test_schema3_runtimes_and_gc():
+    img = base_image("s3.img", size=48 * MiB)
+
+    def rt_pkg(rid, version="1.0.0", files=None, entry=None, **more):
+        fs = list(files if files is not None else [dict(name="runtime.sqfs", data=b"hsqs" + b"r" * 4096)])
+        return package(rid, version, files=fs, schema=3, kind="runtime", rootfs="runtime.sqfs",
+                       mount_names=["runtime.sqfs"], entry=entry, **more)
+
+    # Rejection cases checked independently of GIZLET_REF.
+    bad_rt_no_rootfs = package("io.test.badrt", "1.0.0", files=[dict(name="data", data=b"x")],
+                               schema=3, kind="runtime", entry=None)
+    p = write_pkg("bad-no-rootfs.gzl", bad_rt_no_rootfs)
+    lib.gc("install", {"app": "io.test.badrt", "src": p, "size": len(bad_rt_no_rootfs),
+                       "sha256": sha(bad_rt_no_rootfs)}, dev=img, ok="invalid")
+
+    bad_rt_missing_file = package("io.test.badrt", "1.0.0", files=[dict(name="data", data=b"x")],
+                                  schema=3, kind="runtime", rootfs="missing.sqfs", entry=None)
+    p = write_pkg("bad-missing-rootfs.gzl", bad_rt_missing_file)
+    lib.gc("install", {"app": "io.test.badrt", "src": p, "size": len(bad_rt_missing_file),
+                       "sha256": sha(bad_rt_missing_file)}, dev=img, ok="invalid")
+
+    bad_rt_payload = rt_pkg("io.test.badrt", files=[dict(name="runtime.sqfs", data=b"hsqs"),
+                                                    dict(name="p.sqfs", data=b"hsqs")],
+                            payload="p.sqfs")
+    p = write_pkg("bad-rt-payload.gzl", bad_rt_payload)
+    lib.gc("install", {"app": "io.test.badrt", "src": p, "size": len(bad_rt_payload),
+                       "sha256": sha(bad_rt_payload)}, dev=img, ok="invalid")
+
+    # Install base runtime with GitHub origin (entry omitted).
+    rt_base = rt_pkg("io.test.rt_base", "1.0.0")
+    p_base = write_pkg("rt-base.gzl", rt_base)
+    r = lib.gc("install", {"app": "io.test.rt_base", "src": p_base, "size": len(rt_base),
+                           "sha256": sha(rt_base),
+                           "origin": {"repo": "github.com/gizlet/rt-base", "repository_id": 101,
+                                      "channel": "stable"}}, dev=img)
+    eq((r["id"], r["version"], r["starred"]), ("io.test.rt_base", "1.0.0", False))
+
+    # Install runner runtime referencing rt_base, using gizlet.io hosted origin (nullable repository_id).
+    rt_runner = rt_pkg("io.test.runner", "2.0.0", entry="usr/bin/runner",
+                       runtimes=["github.com/gizlet/rt-base"])
+    p_runner = write_pkg("rt-runner.gzl", rt_runner)
+    r = lib.gc("install", {"app": "io.test.runner", "src": p_runner, "size": len(rt_runner),
+                           "sha256": sha(rt_runner),
+                           "origin": {"repo": "gizlet.io/gizlet/runner", "repository_id": None,
+                                      "channel": "dev"}}, dev=img)
+    eq((r["id"], r["version"], r["starred"]), ("io.test.runner", "2.0.0", False))
+
+    # Install extra runtime without origin.
+    rt_extra = rt_pkg("io.test.rt_extra", "0.5.0")
+    p_extra = write_pkg("rt-extra.gzl", rt_extra)
+    lib.gc("install", {"app": "io.test.rt_extra", "src": p_extra, "size": len(rt_extra),
+                       "sha256": sha(rt_extra)}, dev=img)
+
+    # Verify runtime origin.json mode (0644) and absence from device/store/origins.json.
+    rt_tree = lib.ls_tree(img, RUNTIMES)
+    eq(rt_tree["io.test.rt_base/origin.json"][:3], (0o100644, 0, 0), "runtime origin.json mode 0644")
+    eq(json.loads(lib.cat(img, f"/{RUNTIMES}/io.test.runner/origin.json"))["repo"], "gizlet.io/gizlet/runner")
+    eq(lib.gc("info", dev=img)["origins"], {}, "origins.json stays reserved for apps/services")
+
+    # Install runner app WITHOUT entry (runner + payload), and second app WITH entry + runtimes.
+    game1 = package("io.test.game1", "1.0.0",
+                    files=[dict(name="game.sqfs", data=b"hsqs" + b"g" * 1024)],
+                    schema=3, kind="app", entry=None, runner="gizlet.io/gizlet/runner",
+                    payload="game.sqfs", args=["--play"], platform="portmaster")
+    p_game1 = write_pkg("game1.gzl", game1)
+    r = lib.gc("install", {"app": "io.test.game1", "src": p_game1, "size": len(game1),
+                           "sha256": sha(game1), "origin": ORIGIN}, dev=img)
+    eq((r["id"], r["version"]), ("io.test.game1", "1.0.0"))
+
+    game2_mf = json.loads(manifest("io.test.game2", "1.0.0", schema=3, kind="app", entry=None,
+                                   runner="io.test.runner", runtimes=["io.test.rt_extra"]))
+    game2_mf["entry"] = None
+    game2_data = package("io.test.game2", "1.0.0", files=[dict(name="payload.sqfs", data=b"hsqs")],
+                         mf=json.dumps(dict(game2_mf, payload="payload.sqfs")).encode())
+    p_game2 = write_pkg("game2.gzl", game2_data)
+    lib.gc("install", {"app": "io.test.game2", "src": p_game2, "size": len(game2_data),
+                       "sha256": sha(game2_data)}, dev=img)
+
+    # Check info: dependents & origins.
+    info = lib.gc("info", dev=img)
+    pkgs = {p["id"]: p for p in info["packages"]}
+    eq(pkgs["io.test.rt_base"]["dependents"], ["io.test.game1", "io.test.game2"], "transitive runtime dependents")
+    eq(pkgs["io.test.runner"]["dependents"], ["io.test.game1", "io.test.game2"], "runner dependents")
+    eq(pkgs["io.test.rt_extra"]["dependents"], ["io.test.game2"], "extra runtime dependents")
+    eq(pkgs["io.test.rt_base"]["origin"]["repo"], "github.com/gizlet/rt-base")
+    check("origin" not in pkgs["io.test.rt_extra"], "local runtime has no origin")
+
+    # Cross-kind conflicts.
+    app_same_id = package("io.test.runner", "1.0.0")
+    p_same = write_pkg("same-id-app.gzl", app_same_id)
+    lib.gc("install", {"app": "io.test.runner", "src": p_same, "size": len(app_same_id),
+                       "sha256": sha(app_same_id)}, dev=img, ok="invalid")
+    rt_same_id = rt_pkg("io.test.game1", "1.0.0")
+    p_rt_same = write_pkg("same-id-rt.gzl", rt_same_id)
+    lib.gc("install", {"app": "io.test.game1", "src": p_rt_same, "size": len(rt_same_id),
+                       "sha256": sha(rt_same_id)}, dev=img, ok="invalid")
+
+    # Referenced runtime cannot be uninstalled directly; kind mismatch also fails.
+    lib.gc("uninstall", {"app": "io.test.rt_base"}, dev=img, ok="invalid")
+    lib.gc("uninstall", {"app": "io.test.rt_base", "kind": "app"}, dev=img, ok="invalid")
+
+    # Removing game2 GCs only rt_extra; rt_base & runner remain for game1.
+    u2 = lib.gc("uninstall", {"app": "io.test.game2"}, dev=img)
+    eq(u2, {"removed": True, "gc_runtimes": ["io.test.rt_extra"]}, "uninstall game2 GC")
+    lib.fsck(img)
+
+    # Removing game1 GCs both rt_base and runner.
+    u1 = lib.gc("uninstall", {"app": "io.test.game1"}, dev=img)
+    eq(u1, {"removed": True, "gc_runtimes": ["io.test.rt_base", "io.test.runner"]}, "uninstall game1 GC")
+    eq([p for p in lib.gc("info", dev=img)["packages"] if p["kind"] == "runtime"], [], "all runtimes GCd")
+
+    # Unreferenced runtime can be installed & directly uninstalled by kind="runtime",
+    # and interrupted runtime install recovers on next op.
+    lib.gc("install", {"app": "io.test.rt_base", "src": p_base, "size": len(rt_base),
+                       "sha256": sha(rt_base),
+                       "origin": {"repo": "github.com/gizlet/rt-base", "repository_id": 101,
+                                  "channel": "stable"}}, dev=img)
+    put_file(img, "/device/store/pending.json",
+             json.dumps({"id": "io.test.rt_base", "origin": {"repo": "github.com/gizlet/rt-new",
+                         "repository_id": 999, "version": "1.0.0", "tag": "v1.0.0",
+                         "sha256": "11" * 32, "channel": "dev"},
+                         "before": "0.000000000", "runtime": True}).encode(), 0o600)
+    lib.debugfs(img, [f"cd /{RUNTIMES}", "mkdir .install-stale", "mkdir .remove-stale"], write=True)
+    lib.gc("install", {"app": "io.test.rt_extra", "src": p_extra, "size": len(rt_extra),
+                       "sha256": sha(rt_extra)}, dev=img)
+    eq(json.loads(lib.cat(img, f"/{RUNTIMES}/io.test.rt_base/origin.json"))["repo"],
+       "github.com/gizlet/rt-new", "pending.json runtime recovery wrote origin.json")
+    eq(lib.gc("uninstall", {"app": "io.test.rt_base", "kind": "runtime"}, dev=img), {"removed": True})
+    eq(lib.gc("uninstall", {"app": "io.test.rt_extra"}, dev=img), {"removed": True})
+    lib.fsck(img)
+
+
+@skippable
+def test_runtime_equivalence():
+    img = base_image("rteq.img")
+    pair = Pair("rteq", img)
+    rt_origin = {"repo": "github.com/gizlet/rt-pair", "repository_id": 505, "channel": "stable"}
+    rt_v1 = package("io.test.rtpair", "1.0.0",
+                    files=[dict(name="runtime.sqfs", data=b"hsqs" + b"a" * 4096)],
+                    schema=3, kind="runtime", rootfs="runtime.sqfs",
+                    mount_names=["runtime.sqfs"], entry=None)
+    p_rt1 = write_pkg("rtpair-1.gzl", rt_v1)
+    pair.install(p_rt1, "io.test.rtpair", "1.0.0", rt_origin, kind="runtime")
+    pair.compare()
+
+    # Invalid runtime without rootfs rejected by both.
+    rt_bad = package("io.test.rtbad", "1.0.0", files=[dict(name="x", data=b"x")],
+                     schema=3, kind="runtime", entry=None)
+    pair.install(write_pkg("rtbad.gzl", rt_bad), "io.test.rtbad", "1.0.0",
+                 expect="invalid", kind="runtime")
+    pair.compare()
+
+    # Update runtime, then replace with local (drops origin.json).
+    rt_v2 = package("io.test.rtpair", "1.1.0",
+                    files=[dict(name="runtime.sqfs", data=b"hsqs" + b"b" * 4096)],
+                    schema=3, kind="runtime", rootfs="runtime.sqfs",
+                    mount_names=["runtime.sqfs"], entry=None)
+    pair.install(write_pkg("rtpair-2.gzl", rt_v2), "io.test.rtpair", "1.1.0",
+                 dict(rt_origin, channel="dev"), kind="runtime")
+    pair.compare()
+
+    # Install Schema 3 app depending on runtime, verify referenced runtime uninstall is refused by both,
+    # then uninstall app and verify both GC the unreferenced runtime identically.
+    app_pkg = package("io.test.rtconsumer", "1.0.0",
+                      files=[dict(name="bin/run", data=b"#!/bin/sh\necho ok\n", mode=0o100755),
+                             dict(name="game.sqfs", data=b"hsqs" + b"p" * 2048)],
+                      schema=3, kind="app", entry="bin/run",
+                      runner="github.com/gizlet/rt-pair", payload="game.sqfs",
+                      args=["--fullscreen"], platform="portmaster")
+    pair.install(write_pkg("rtconsumer.gzl", app_pkg), "io.test.rtconsumer", "1.0.0", ORIGIN)
+    pair.compare()
+    pair.uninstall("io.test.rtpair", kind="runtime", expect="invalid")
+    pair.uninstall("io.test.rtconsumer", gc_runtimes=["io.test.rtpair"])
+    pair.compare()
+    return "runtime equivalence verified"
+
+
+@skippable
+def test_crash_runtime_install():
+    need_ref()
+    base = base_image("crrt.img", size=32 * MiB)
+    rt1 = package("io.test.crrt", "1.0.0",
+                  files=[dict(name="runtime.sqfs", data=b"hsqs" + b"1" * 9000)],
+                  schema=3, kind="runtime", rootfs="runtime.sqfs", entry=None)
+    p1 = write_pkg("crrt-1.gzl", rt1)
+    rt_origin = {"repo": "github.com/gizlet/crrt", "repository_id": 606, "channel": "stable"}
+    lib.gc("install", {"app": "io.test.crrt", "src": p1, "size": len(rt1), "sha256": sha(rt1),
+                       "origin": rt_origin}, dev=base)
+    rt2 = package("io.test.crrt", "2.0.0",
+                  files=[dict(name="runtime.sqfs", data=b"hsqs" + b"2" * 7000)],
+                  schema=3, kind="runtime", rootfs="runtime.sqfs", entry=None)
+    p2 = write_pkg("crrt-2.gzl", rt2)
+    n, counts = crash_run(base, ("install", {"app": "io.test.crrt", "src": p2, "size": len(rt2),
+                                             "sha256": sha(rt2), "origin": dict(rt_origin, channel="dev")}),
+                          "crrt")
     return f"{n} writes, cut before each: old {counts['old']}, new {counts['new']}"
 
 

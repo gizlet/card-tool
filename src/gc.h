@@ -16,7 +16,7 @@
 #include "ext2fs/ext2fs.h"
 #include "cJSON.h"
 
-#define GC_VERSION "0.3.1"
+#define GC_VERSION "0.4.0"
 #define GC_DATA_UUID "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
 
 /*
@@ -113,6 +113,7 @@ void json_push(struct jv *obj, struct jv *key, struct jv *item);
 struct jv *json_get(const struct jv *obj, const char *key);	/* the last one */
 void json_normalize(struct jv *obj);	/* sorted, last of equal keys, ordered */
 struct jv *json_new_null(void);
+struct jv *json_new_bool(int b);
 struct jv *json_new_u64(unsigned long long u);
 int json_is_string(const struct jv *v);	/* a string serde accepts as String */
 int json_key_is(const struct jv *key, const char *name);
@@ -312,8 +313,10 @@ int fsx_create(ext2_ino_t parent, const char *name, int mode,
 	       void *priv, unsigned char sha[32], uint64_t *done, uint64_t total,
 	       const char *label, blk64_t prefer, ext2_ino_t *ino);
 /* The launcher's write_atomic: `<stem>.<pid>.tmp`, then renamed over name,
- * the replacement one block write. Mode 0600. */
+ * the replacement one block write. Mode 0600, or mode via _mode. */
 int fsx_write_atomic(ext2_ino_t dir, const char *name, const void *data, size_t len);
+int fsx_write_atomic_mode(ext2_ino_t dir, const char *name, int mode,
+			  const void *data, size_t len);
 /* Random access to a regular file on the card. */
 struct fsx_reader;
 int fsx_reader_open(ext2_ino_t ino, struct fsx_reader **r);

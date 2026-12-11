@@ -1,18 +1,19 @@
 /*
  * gizlet-card: install and uninstall, as the handheld's own installer does
- * them (gizlet/os v0.5.1: launcher/src/apps.rs, store.rs, inbox.rs, lib.rs).
+ * them (gizlet/os v0.7.2: launcher/src/apps.rs, store.rs, inbox.rs, lib.rs).
  *
  * An install unpacks the package into
- * device/packages/apps/.install-gizlet-card, renames the installed version
- * to .old-<id>, the new one to <id>, and deletes .old-<id>; before that,
- * device/store/pending.json records the origin the app takes once its new
- * version is in place, and origins.json is written and pending.json deleted
- * after. These are the launcher's names and order, so a write cut short is
- * finished by the handheld's own recovery (Library::recover for apps/,
- * Store::recover for pending.json) once e2fsck -p has repaired the card.
- * To keep every intermediate state one e2fsck -p repairs, a directory is
- * renamed in one block write (dirblk.c) and files are replaced as
- * fsx_write_atomic replaces them. Every check runs before the first write.
+ * device/packages/{apps,runtimes}/.install-gizlet-card, renames the installed
+ * version to .old-<id>, the new one to <id>, and deletes .old-<id>; before
+ * that, device/store/pending.json records the origin the package takes once its
+ * new version is in place, and origins.json (or runtimes/<id>/origin.json) is
+ * written and pending.json deleted after. These are the launcher's names and
+ * order, so a write cut short is finished by the handheld's own recovery
+ * (Library::recover for apps/ and runtimes/, Store::recover for pending.json)
+ * once e2fsck -p has repaired the card. To keep every intermediate state one
+ * e2fsck -p repairs, a directory is renamed in one block write (dirblk.c) and
+ * files are replaced as fsx_write_atomic replaces them. Every check runs
+ * before the first write.
  *
  * Copyright (C) 2026 Gizlet contributors. GPL-2.0; see LICENSE.
  */
@@ -78,29 +79,66 @@ static int hex_lower(const char *s, size_t len, size_t want)
 	return 1;
 }
 
-/* store.rs is_repo: github.com/<owner>/<repo>. */
+/* store.rs is_repo: github.com/<owner>/<repo> or gizlet.io/<owner>/<slug>. */
 static int repo_ok(const char *r)
 {
-	size_t i, parts = 1, part = 0;
+	if (!strncmp(r, "github.com/", 11)) {
+		const char *p = r + 11, *slash = strchr(p, '/');
+		const char *parts[2];
+		size_t lens[2], k, i;
 
-	if (strncmp(r, "github.com/", 11))
-		return 0;
-	for (i = 0; r[i]; i++) {
-		unsigned char c = (unsigned char) r[i];
-
-		if (c == '/') {
-			if (!part)
-				return 0;
-			part = 0;
-			parts++;
-		} else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			   (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
-			part++;
-		} else {
+		if (!slash || strchr(slash + 1, '/'))
 			return 0;
+		parts[0] = p;
+		lens[0] = (size_t) (slash - p);
+		parts[1] = slash + 1;
+		lens[1] = strlen(parts[1]);
+		for (k = 0; k < 2; k++) {
+			if (!lens[k] || (lens[k] == 1 && parts[k][0] == '.') ||
+			    (lens[k] == 2 && parts[k][0] == '.' && parts[k][1] == '.'))
+				return 0;
+			for (i = 0; i < lens[k]; i++) {
+				unsigned char c = (unsigned char) parts[k][i];
+
+				if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				      (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+					return 0;
+			}
 		}
+		return 1;
 	}
-	return parts == 3 && part;
+	if (!strncmp(r, "gizlet.io/", 10)) {
+		const char *owner = r + 10, *slash = strchr(owner, '/'), *slug;
+		size_t olen, slen, i;
+
+		if (!slash || strchr(slash + 1, '/'))
+			return 0;
+		olen = (size_t) (slash - owner);
+		slug = slash + 1;
+		slen = strlen(slug);
+		if (olen < 1 || olen > 39 || owner[0] == '-' || owner[olen - 1] == '-')
+			return 0;
+		for (i = 0; i < olen; i++) {
+			unsigned char c = (unsigned char) owner[i];
+
+			if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+				return 0;
+			if (c == '-' && i + 1 < olen && owner[i + 1] == '-')
+				return 0;
+		}
+		if (slen < 1 || slen > 100 || (slen == 1 && slug[0] == '.') ||
+		    (slen == 2 && slug[0] == '.' && slug[1] == '.'))
+			return 0;
+		for (i = 0; i < slen; i++) {
+			unsigned char c = (unsigned char) slug[i];
+
+			if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			      c == '.' || c == '_' || c == '-'))
+				return 0;
+		}
+		return 1;
+	}
+	return 0;
 }
 
 /* apps.rs runs_here */
@@ -271,7 +309,8 @@ static int room_beside(ext2_ino_t dir, const char *name, unsigned *room)
 struct manifest {
 	struct jv *root;
 	const struct jv *id, *name, *version, *tier, *target, *entry;
-	int service;
+	const struct jv *rootfs, *payload, *runner, *runtimes;
+	int service, runtime;
 };
 
 static void manifest_free(struct manifest *m)
@@ -283,13 +322,15 @@ static void manifest_free(struct manifest *m)
 enum {
 	M_SCHEMA, M_KIND, M_RUNTIME, M_ID, M_NAME, M_CATEGORY, M_VERSION, M_TIER,
 	M_TARGET, M_ENTRY, M_SETTINGS, M_ICON, M_COLOR, M_DESCRIPTION, M_NAMES,
-	M_DESCRIPTIONS, M_COUNT
+	M_DESCRIPTIONS, M_MEMORY_TIER, M_ROOTFS, M_CAPABILITIES, M_RUNNER,
+	M_RUNTIMES, M_ARGS, M_PAYLOAD, M_MOUNT_NAMES, M_PLATFORM, M_COUNT
 };
 
 static const char *const m_field[M_COUNT] = {
 	"schema", "kind", "runtime", "id", "name", "category", "version", "tier",
 	"target", "entry", "settings", "icon", "color", "description", "names",
-	"descriptions",
+	"descriptions", "memory_tier", "rootfs", "capabilities", "runner",
+	"runtimes", "args", "payload", "mount_names", "platform",
 };
 
 /* Option<u32> */
@@ -318,6 +359,19 @@ static int string_map(const struct jv *v)
 	return 1;
 }
 
+/* Vec<String> */
+static int string_array(const struct jv *v)
+{
+	size_t i;
+
+	if (v->type != JV_ARR)
+		return 0;
+	for (i = 0; i < v->n; i++)
+		if (!json_is_string(v->items[i]))
+			return 0;
+	return 1;
+}
+
 static int blank(const struct jv *v)
 {
 	size_t n;
@@ -334,16 +388,56 @@ static const char *path_problem(const struct jv *v)
 	return zip_name_problem(v->str);
 }
 
+static const char *single_filename_problem(const struct jv *v)
+{
+	const char *problem = path_problem(v);
+
+	if (problem)
+		return problem;
+	if (strchr(v->str, '/'))
+		return "must be a single filename";
+	return NULL;
+}
+
+static const char *dep_problem(const struct jv *v)
+{
+	const char *p, *slash;
+
+	if (memchr(v->str, 0, v->len))
+		return "is not a valid runtime reference";
+	if (blank(v))
+		return "is empty";
+	if (app_id_ok(v->str, v->len) || repo_ok(v->str))
+		return NULL;
+	if (v->str[0] == '/' || strpbrk(v->str, "\\?#"))
+		return "is not a valid runtime reference";
+	for (p = v->str; ; p = slash + 1) {
+		size_t plen;
+
+		slash = strchr(p, '/');
+		plen = slash ? (size_t) (slash - p) : strlen(p);
+		if (!plen || (plen == 1 && p[0] == '.') ||
+		    (plen == 2 && p[0] == '.' && p[1] == '.'))
+			return "has an empty, . or .. part";
+		if (!slash)
+			break;
+	}
+	return NULL;
+}
+
 /* Manifest::parse (with validate): 0, or -1 with why. */
 static int parse_manifest(const char *text, size_t len, struct manifest *m, char *why,
 			  size_t whylen)
 {
+	static const char *const caps[3] = {
+		"CAP_NET_ADMIN", "CAP_NET_BIND_SERVICE", "CAP_NET_RAW",
+	};
 	const struct jv *f[M_COUNT];
 	const struct jv *kind;
 	unsigned long long schema = 1;
 	struct jv *root;
-	size_t i, dashes = 0;
-	int k;
+	size_t i, j, dashes = 0;
+	int k, is_service, is_runtime, has_runner;
 
 	memset(m, 0, sizeof(*m));
 	memset(f, 0, sizeof(f));
@@ -382,12 +476,17 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 		case M_VERSION:
 		case M_TIER:
 		case M_TARGET:
-		case M_ENTRY:
 			ok = json_is_string(v);
 			break;
 		case M_NAMES:
 		case M_DESCRIPTIONS:
 			ok = string_map(v);
+			break;
+		case M_CAPABILITIES:
+		case M_RUNTIMES:
+		case M_ARGS:
+		case M_MOUNT_NAMES:
+			ok = string_array(v);
 			break;
 		default:
 			ok = opt_string(v);
@@ -397,7 +496,7 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 			goto bad;
 		}
 	}
-	for (k = M_ID; k <= M_ENTRY; k++)
+	for (k = M_ID; k <= M_TARGET; k++)
 		if (k != M_CATEGORY && !f[k]) {
 			snprintf(why, whylen, "manifest.json: missing field `%s`", m_field[k]);
 			goto bad;
@@ -407,17 +506,20 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 		schema = f[M_SCHEMA]->u;
 	kind = f[M_KIND] && f[M_KIND]->type == JV_STR ? f[M_KIND] : NULL;
 	if (!((schema == 1 && (!kind || jv_eq(kind, "app"))) ||
-	      (schema == 2 && kind && (jv_eq(kind, "app") || jv_eq(kind, "service"))))) {
+	      (schema == 2 && kind && (jv_eq(kind, "app") || jv_eq(kind, "service"))) ||
+	      (schema == 3 && kind && (jv_eq(kind, "app") || jv_eq(kind, "service") ||
+				       jv_eq(kind, "runtime"))))) {
 		snprintf(why, whylen, "unsupported manifest schema or kind");
 		goto bad;
 	}
+	is_service = kind && jv_eq(kind, "service");
+	is_runtime = kind && jv_eq(kind, "runtime");
 	if (f[M_RUNTIME] && f[M_RUNTIME]->type == JV_NUM && f[M_RUNTIME]->u != 1) {
 		snprintf(why, whylen, "unsupported Gizlet runtime %llu", f[M_RUNTIME]->u);
 		goto bad;
 	}
-	if (blank(f[M_NAME]) || blank(f[M_VERSION]) || blank(f[M_ENTRY])) {
-		snprintf(why, whylen, "manifest has no %s",
-			 blank(f[M_NAME]) ? "name" : blank(f[M_VERSION]) ? "version" : "entry");
+	if (blank(f[M_NAME]) || blank(f[M_VERSION])) {
+		snprintf(why, whylen, "manifest has no %s", blank(f[M_NAME]) ? "name" : "version");
 		goto bad;
 	}
 	if (!app_id_ok(f[M_ID]->str, f[M_ID]->len)) {
@@ -434,15 +536,119 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 		snprintf(why, whylen, "target is not a target triple");
 		goto bad;
 	}
+	if (f[M_RUNNER] && f[M_RUNNER]->type == JV_STR) {
+		const char *problem = dep_problem(f[M_RUNNER]);
+
+		if (problem) {
+			snprintf(why, whylen, "runner %s", problem);
+			goto bad;
+		}
+	}
+	if (f[M_RUNTIMES]) {
+		for (i = 0; i < f[M_RUNTIMES]->n; i++) {
+			const char *problem = dep_problem(f[M_RUNTIMES]->items[i]);
+
+			if (problem) {
+				snprintf(why, whylen, "runtime dependency %s", problem);
+				goto bad;
+			}
+		}
+	}
+	has_runner = schema == 3 && !is_service && !is_runtime &&
+		     f[M_RUNNER] && f[M_RUNNER]->type == JV_STR;
+	if (is_runtime) {
+		if (!f[M_ROOTFS] || f[M_ROOTFS]->type != JV_STR || blank(f[M_ROOTFS])) {
+			snprintf(why, whylen, "%s is a runtime and must declare rootfs",
+				 f[M_ID]->str);
+			goto bad;
+		}
+		if (f[M_ENTRY] && f[M_ENTRY]->type == JV_STR && f[M_ENTRY]->len > 0 &&
+		    blank(f[M_ENTRY])) {
+			snprintf(why, whylen, "manifest has no entry");
+			goto bad;
+		}
+	} else if (has_runner) {
+		if (f[M_ENTRY] && f[M_ENTRY]->type == JV_STR && f[M_ENTRY]->len > 0 &&
+		    blank(f[M_ENTRY])) {
+			snprintf(why, whylen, "manifest has no entry");
+			goto bad;
+		}
+	} else {
+		if (!f[M_ENTRY] || f[M_ENTRY]->type != JV_STR || blank(f[M_ENTRY])) {
+			snprintf(why, whylen, "manifest has no entry");
+			goto bad;
+		}
+	}
 	for (k = M_ENTRY; k <= M_ICON; k++) {
 		const char *problem;
 
-		if (!f[k] || f[k]->type != JV_STR)
+		if (!f[k] || f[k]->type != JV_STR || (k == M_ENTRY && !f[k]->len))
 			continue;
 		problem = path_problem(f[k]);
 		if (problem) {
 			snprintf(why, whylen, "%s %s", m_field[k], problem);
 			goto bad;
+		}
+	}
+	if (f[M_ROOTFS] && f[M_ROOTFS]->type == JV_STR) {
+		const char *problem;
+
+		if (is_service) {
+			snprintf(why, whylen, "%s is a service, which cannot have rootfs",
+				 f[M_ID]->str);
+			goto bad;
+		}
+		problem = path_problem(f[M_ROOTFS]);
+		if (problem) {
+			snprintf(why, whylen, "rootfs %s", problem);
+			goto bad;
+		}
+	}
+	if (f[M_PAYLOAD] && f[M_PAYLOAD]->type == JV_STR) {
+		const char *problem;
+
+		if (is_service || is_runtime) {
+			snprintf(why, whylen, "%s cannot declare payload", f[M_ID]->str);
+			goto bad;
+		}
+		problem = single_filename_problem(f[M_PAYLOAD]);
+		if (problem) {
+			snprintf(why, whylen, "payload %s", problem);
+			goto bad;
+		}
+	}
+	if (f[M_MOUNT_NAMES]) {
+		for (i = 0; i < f[M_MOUNT_NAMES]->n; i++) {
+			const char *problem = single_filename_problem(f[M_MOUNT_NAMES]->items[i]);
+
+			if (problem) {
+				snprintf(why, whylen, "mount_names entry %s", problem);
+				goto bad;
+			}
+		}
+	}
+	if (f[M_CAPABILITIES] && f[M_CAPABILITIES]->n > 0) {
+		int seen_caps[3] = { 0, 0, 0 };
+
+		if (!is_service) {
+			snprintf(why, whylen, "%s is not a service; only services may declare capabilities",
+				 f[M_ID]->str);
+			goto bad;
+		}
+		for (i = 0; i < f[M_CAPABILITIES]->n; i++) {
+			for (j = 0; j < 3; j++)
+				if (jv_eq(f[M_CAPABILITIES]->items[i], caps[j]))
+					break;
+			if (j == 3) {
+				snprintf(why, whylen, "unsupported capability `%s`",
+					 f[M_CAPABILITIES]->items[i]->str);
+				goto bad;
+			}
+			if (seen_caps[j]) {
+				snprintf(why, whylen, "duplicate capability `%s`", caps[j]);
+				goto bad;
+			}
+			seen_caps[j] = 1;
 		}
 	}
 	m->root = root;
@@ -451,8 +657,14 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 	m->version = f[M_VERSION];
 	m->tier = f[M_TIER];
 	m->target = f[M_TARGET];
-	m->entry = f[M_ENTRY];
-	m->service = kind && jv_eq(kind, "service");
+	m->entry = (f[M_ENTRY] && f[M_ENTRY]->type == JV_STR && f[M_ENTRY]->len > 0) ?
+		   f[M_ENTRY] : NULL;
+	m->rootfs = (f[M_ROOTFS] && f[M_ROOTFS]->type == JV_STR) ? f[M_ROOTFS] : NULL;
+	m->payload = (f[M_PAYLOAD] && f[M_PAYLOAD]->type == JV_STR) ? f[M_PAYLOAD] : NULL;
+	m->runner = (f[M_RUNNER] && f[M_RUNNER]->type == JV_STR) ? f[M_RUNNER] : NULL;
+	m->runtimes = f[M_RUNTIMES];
+	m->service = is_service;
+	m->runtime = is_runtime;
 	return 0;
 bad:
 	json_free(root);
@@ -687,7 +899,7 @@ static void origins_text(const struct origins *m, struct sbuf *b)
 
 struct pending {
 	struct jv *id, *before;		/* before NULL: none */
-	int has_origin;
+	int has_origin, runtime;
 	struct origin origin;
 };
 
@@ -699,12 +911,12 @@ static void pending_free(struct pending *p)
 	memset(p, 0, sizeof(*p));
 }
 
-/* serde_json::from_slice::<Pending>: a map, or a sequence of its three
+/* serde_json::from_slice::<Pending>: a map, or a sequence of its
  * fields; unknown fields ignored. */
 static int parse_pending(const char *data, size_t len, struct pending *p)
 {
-	static const char *const names[3] = { "id", "origin", "before" };
-	const struct jv *f[3] = { NULL, NULL, NULL };
+	static const char *const names[4] = { "id", "origin", "before", "runtime" };
+	const struct jv *f[4] = { NULL, NULL, NULL, NULL };
 	struct jv *root = json_parse(data, len, NULL, 0);
 	size_t i;
 	int k;
@@ -716,17 +928,17 @@ static int parse_pending(const char *data, size_t len, struct pending *p)
 		for (i = 0; i < root->n; i++) {
 			if (!json_is_string(root->keys[i]))
 				goto bad;
-			for (k = 0; k < 3; k++)
+			for (k = 0; k < 4; k++)
 				if (json_key_is(root->keys[i], names[k]))
 					break;
-			if (k == 3)
+			if (k == 4)
 				continue;
 			if (f[k])
 				goto bad;
 			f[k] = root->items[i];
 		}
-	} else if (root->type == JV_ARR && root->n == 3) {
-		for (k = 0; k < 3; k++)
+	} else if (root->type == JV_ARR && (root->n == 3 || root->n == 4)) {
+		for (k = 0; k < (int) root->n; k++)
 			f[k] = root->items[k];
 	} else {
 		goto bad;
@@ -743,6 +955,11 @@ static int parse_pending(const char *data, size_t len, struct pending *p)
 			goto bad;
 		p->before = json_copy(f[2]);
 	}
+	if (f[3]) {
+		if (f[3]->type != JV_BOOL)
+			goto bad;
+		p->runtime = f[3]->boolean;
+	}
 	p->id = json_copy(f[0]);
 	json_free(root);
 	return 0;
@@ -752,23 +969,24 @@ bad:
 	return -1;
 }
 
-/* serde_json::to_vec(&Pending { id, origin, before }) */
+/* serde_json::to_vec(&Pending { id, origin, before, runtime }) */
 static void pending_text(const char *id, const struct origin *o, const char *before,
-			 struct sbuf *b)
+			 int runtime, struct sbuf *b)
 {
 	struct jv *v = json_new_object(1);
 
 	json_push(v, json_new_string("id"), json_new_string(id));
 	json_push(v, json_new_string("origin"), o ? origin_value(o) : json_new_null());
 	json_push(v, json_new_string("before"), before ? json_new_string(before) : json_new_null());
+	json_push(v, json_new_string("runtime"), json_new_bool(runtime));
 	json_out(b, v, 0, 0);
 	json_free(v);
 }
 
-/* ---- the library: apps/ as it is once recovery has run ---- */
+/* ---- the library: apps/ and runtimes/ as they are once recovery has run ---- */
 
 struct dirs {
-	ext2_ino_t device, packages, apps, services, store, profiles;
+	ext2_ino_t device, packages, apps, services, runtimes, store, profiles;
 };
 
 static int dir_or_missing(ext2_ino_t parent, const char *name, const char *label,
@@ -798,6 +1016,7 @@ static int open_dirs(struct dirs *d)
 		return gc_fail("invalid", "the card has no device folder");
 	if (dir_or_missing(d->device, "packages", "device/packages", &d->packages) ||
 	    dir_or_missing(d->packages, "apps", "device/packages/apps", &d->apps) ||
+	    dir_or_missing(d->packages, "runtimes", "device/packages/runtimes", &d->runtimes) ||
 	    dir_or_missing(d->device, "store", "device/store", &d->store) ||
 	    subdir(d->packages, "services", &d->services) ||
 	    subdir(EXT2_ROOT_INO, "profiles", &d->profiles))
@@ -844,23 +1063,47 @@ static int load_app(ext2_ino_t dir, const char *id, struct manifest *m, char sta
 	return 0;
 }
 
-/* apps/<id> once Library::recover has run: <id>, or the backup .old-<id>
+/* dir/<id> once Library::recover has run: <id>, or the backup .old-<id>
  * it puts back. 0 found, 1 neither. */
-static int app_entry(const struct dirs *d, const char *id, ext2_ino_t *ino,
+static int pkg_entry(ext2_ino_t dir, const char *id, ext2_ino_t *ino,
 		     struct ext2_inode_large *inode, int *backup)
 {
 	char *old;
-	int rc = look(d->apps, id, ino, inode);
+	int rc;
 
 	*backup = 0;
+	if (!dir)
+		return 1;
+	rc = look(dir, id, ino, inode);
 	if (rc <= 0)
 		return rc;
 	old = concat3(".old-", id, "");
-	rc = look(d->apps, old, ino, inode);
+	rc = look(dir, old, ino, inode);
 	free(old);
 	if (!rc)
 		*backup = 1;
 	return rc;
+}
+
+/* <pkg_dir>/origin.json: 0 loaded, 1 absent/invalid, -1 error. */
+static int load_runtime_origin_dir(ext2_ino_t pkg_dir, struct origin *o)
+{
+	struct jv *v;
+	char *data;
+	size_t len;
+	int rc;
+
+	memset(o, 0, sizeof(*o));
+	rc = read_text(pkg_dir, "origin.json", MAX_SMALL, 0, &data, &len);
+	if (rc)
+		return rc;
+	v = json_parse(data, len, NULL, 0);
+	free(data);
+	if (!v)
+		return 1;
+	rc = parse_origin(v, o);
+	json_free(v);
+	return rc ? 1 : 0;
 }
 
 /* store.rs install_stamp, once recovery has run: 0, 1 when `id` is not
@@ -874,23 +1117,36 @@ static int stamp_of(const struct dirs *d, const char *id, size_t idlen, char sta
 
 	if (!app_id_ok(id, idlen))
 		return 1;
-	rc = app_entry(d, id, &ino, &inode, &backup);
+	rc = pkg_entry(d->apps, id, &ino, &inode, &backup);
 	if (rc < 0)
 		return -1;
 	if (!rc && LINUX_S_ISDIR(inode.i_mode)) {
 		rc = load_app(ino, id, &m, stamp);
-		if (!rc)
+		if (!rc) {
+			rc = (!m.service && !m.runtime) ? 0 : 1;
 			manifest_free(&m);
+		}
 		return rc;
 	}
 	rc = look(d->services, id, &ino, &inode);
+	if (rc < 0)
+		return -1;
+	if (!rc && LINUX_S_ISDIR(inode.i_mode)) {
+		rc = load_app(ino, id, &m, stamp);
+		if (!rc) {
+			rc = m.service ? 0 : 1;
+			manifest_free(&m);
+		}
+		return rc;
+	}
+	rc = pkg_entry(d->runtimes, id, &ino, &inode, &backup);
 	if (rc)
 		return rc;
 	if (!LINUX_S_ISDIR(inode.i_mode))
 		return 1;
 	rc = load_app(ino, id, &m, stamp);
 	if (!rc) {
-		rc = m.service ? 0 : 1;
+		rc = m.runtime ? 0 : 1;
 		manifest_free(&m);
 	}
 	return rc;
@@ -902,7 +1158,49 @@ struct store_state {
 	struct origins origins;	/* as they are once Store recovery has run */
 	int pending;		/* pending.json is a file recovery deletes */
 	int commit;		/* recovery writes origins.json */
+	int rt_commit;		/* recovery writes/removes runtimes/<id>/origin.json */
+	struct jv *rt_id;
+	int rt_has_origin;
+	struct origin rt_origin;
 };
+
+static void store_state_free(struct store_state *s)
+{
+	origins_free(&s->origins);
+	json_free(s->rt_id);
+	origin_free(&s->rt_origin);
+	memset(s, 0, sizeof(*s));
+}
+
+static int write_runtime_origin(ext2_ino_t runtimes_dir, const char *id,
+				int has_origin, const struct origin *o)
+{
+	struct ext2_inode_large inode;
+	ext2_ino_t rt_ino, orig_ino;
+	struct sbuf b = { NULL, 0, 0 };
+	struct jv *v;
+	int rc;
+
+	if (!runtimes_dir)
+		return 0;
+	rc = look(runtimes_dir, id, &rt_ino, &inode);
+	if (rc < 0)
+		return -1;
+	if (rc || !LINUX_S_ISDIR(inode.i_mode))
+		return 0;
+	if (!has_origin) {
+		rc = look(rt_ino, "origin.json", &orig_ino, NULL);
+		if (rc < 0)
+			return -1;
+		return rc ? 0 : fsx_remove(rt_ino, "origin.json");
+	}
+	v = origin_value(o);
+	json_out(&b, v, 1, 0);
+	json_free(v);
+	rc = fsx_write_atomic_mode(rt_ino, "origin.json", GC_PACKAGE_FILE_MODE, b.s, b.len);
+	sbuf_free(&b);
+	return rc;
+}
 
 static int store_state(const struct dirs *d, struct store_state *s)
 {
@@ -940,13 +1238,40 @@ static int store_state(const struct dirs *d, struct store_state *s)
 		return -1;
 	}
 	if (!rc && !(p.before && jv_eq(p.before, stamp))) {
-		/* The install landed: its origin is recorded. */
-		s->commit = 1;
-		if (p.has_origin) {
-			origins_put(&s->origins, p.id, &p.origin);
+		int is_rt = p.runtime;
+
+		if (!is_rt && app_id_ok(p.id->str, p.id->len)) {
+			struct manifest rm;
+			char rstamp[48];
+			int backup, lrc;
+
+			lrc = pkg_entry(d->runtimes, p.id->str, &ino, &inode, &backup);
+			if (lrc < 0) {
+				pending_free(&p);
+				return -1;
+			}
+			if (!lrc && LINUX_S_ISDIR(inode.i_mode) &&
+			    load_app(ino, p.id->str, &rm, rstamp) == 0) {
+				is_rt = rm.runtime;
+				manifest_free(&rm);
+			}
+		}
+		if (is_rt) {
+			s->rt_commit = 1;
+			s->rt_id = p.id;
 			p.id = NULL;
+			s->rt_has_origin = p.has_origin;
+			if (p.has_origin)
+				origin_copy(&s->rt_origin, &p.origin);
 		} else {
-			origins_remove(&s->origins, p.id->str);
+			/* The install landed: its origin is recorded. */
+			s->commit = 1;
+			if (p.has_origin) {
+				origins_put(&s->origins, p.id, &p.origin);
+				p.id = NULL;
+			} else {
+				origins_remove(&s->origins, p.id->str);
+			}
 		}
 	}
 	pending_free(&p);
@@ -974,51 +1299,59 @@ static int removable(ext2_ino_t ino)
 	return LINUX_S_ISDIR(inode.i_mode) || LINUX_S_ISLNK(inode.i_mode);
 }
 
+static int recover_dir(ext2_ino_t dir)
+{
+	struct fsx_entry *e;
+	size_t n, i;
+	int rc = 0;
+
+	if (!dir)
+		return 0;
+	if (fsx_list(dir, &e, &n))
+		return -1;
+	for (i = 0; i < n && !rc; i++) {
+		const char *name = e[i].name;
+		ext2_ino_t ino;
+		int r;
+
+		if (!strncmp(name, ".install-", 9) || !strncmp(name, ".remove-", 8)) {
+			r = removable(e[i].ino);
+			rc = r < 0 || (r && fsx_remove(dir, name));
+			continue;
+		}
+		if (strncmp(name, ".old-", 5) || !app_id_ok(name + 5, strlen(name + 5)))
+			continue;
+		r = look(dir, name + 5, &ino, NULL);
+		if (r < 0) {
+			rc = -1;
+		} else if (!r) {
+			r = removable(e[i].ino);
+			rc = r < 0 || (r && fsx_remove(dir, name));
+		} else {
+			rc = fsx_rename(dir, name, name + 5);
+		}
+	}
+	fsx_free_list(e, n);
+	return rc ? -1 : 0;
+}
+
 /*
- * Library::recover for apps/ (services/ is left to the handheld): staging
- * and removal folders go, a backup beside its app goes, a backup without
- * one goes back in place. Then Store::recover.
+ * Library::recover for apps/ and runtimes/ (services/ is left to the handheld):
+ * staging and removal folders go, a backup beside its package goes, a backup
+ * without one goes back in place. Then Store::recover.
  */
 static int recover(const struct dirs *d, struct store_state *s)
 {
-	if (d->apps) {
-		struct fsx_entry *e;
-		size_t n, i;
-		int rc = 0;
-
-		if (fsx_list(d->apps, &e, &n))
-			return -1;
-		for (i = 0; i < n && !rc; i++) {
-			const char *name = e[i].name;
-			ext2_ino_t ino;
-			int r;
-
-			if (!strncmp(name, ".install-", 9) || !strncmp(name, ".remove-", 8)) {
-				r = removable(e[i].ino);
-				rc = r < 0 || (r && fsx_remove(d->apps, name));
-				continue;
-			}
-			if (strncmp(name, ".old-", 5) || !app_id_ok(name + 5, strlen(name + 5)))
-				continue;
-			r = look(d->apps, name + 5, &ino, NULL);
-			if (r < 0) {
-				rc = -1;
-			} else if (!r) {
-				r = removable(e[i].ino);
-				rc = r < 0 || (r && fsx_remove(d->apps, name));
-			} else {
-				rc = fsx_rename(d->apps, name, name + 5);
-			}
-		}
-		fsx_free_list(e, n);
-		if (rc)
-			return -1;
-	}
+	if (recover_dir(d->apps) || recover_dir(d->runtimes))
+		return -1;
 	if (s->commit && write_origins(d, &s->origins))
+		return -1;
+	if (s->rt_commit && write_runtime_origin(d->runtimes, s->rt_id->str,
+						 s->rt_has_origin, &s->rt_origin))
 		return -1;
 	if (s->pending && fsx_remove(d->store, "pending.json"))
 		return -1;
-	s->commit = s->pending = 0;
+	s->commit = s->rt_commit = s->pending = 0;
 	return 0;
 }
 
@@ -1229,8 +1562,8 @@ struct req {
 	unsigned long long size;
 	char sha[65];
 	unsigned char digest[32];
-	int has_origin, dev, favorite;
-	const char *repo;
+	int has_origin, has_rid, has_category, dev, favorite;
+	const char *repo, *category, *tag;
 	unsigned long long rid;
 };
 
@@ -1305,15 +1638,38 @@ static int parse_install(const cJSON *args, struct req *r)
 	}
 	if (origin && !cJSON_IsNull(origin)) {
 		const char *channel;
+		const cJSON *rid, *cat, *tag;
 
 		if (!cJSON_IsObject(origin))
 			return gc_fail("invalid", "origin must be an object or null");
 		r->has_origin = 1;
 		r->repo = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(origin, "repo"));
 		if (!r->repo || !repo_ok(r->repo))
-			return gc_fail("invalid", "origin.repo must be github.com/<owner>/<repo>");
-		if (whole_number(cJSON_GetObjectItemCaseSensitive(origin, "repository_id"), &r->rid))
-			return gc_fail("invalid", "origin.repository_id must be a number");
+			return gc_fail("invalid", "origin.repo must be github.com/<owner>/<repo> or gizlet.io/<owner>/<slug>");
+		rid = cJSON_GetObjectItemCaseSensitive(origin, "repository_id");
+		if (rid && !cJSON_IsNull(rid)) {
+			if (whole_number(rid, &r->rid))
+				return gc_fail("invalid", "origin.repository_id must be a number");
+			r->has_rid = 1;
+		}
+		cat = cJSON_GetObjectItemCaseSensitive(origin, "category");
+		if (cat) {
+			if (cJSON_IsString(cat)) {
+				r->has_category = 1;
+				r->category = cat->valuestring;
+			} else if (cJSON_IsNull(cat)) {
+				r->has_category = 1;
+				r->category = NULL;
+			} else {
+				return gc_fail("invalid", "origin.category must be a string or null");
+			}
+		}
+		tag = cJSON_GetObjectItemCaseSensitive(origin, "tag");
+		if (tag && !cJSON_IsNull(tag)) {
+			if (!cJSON_IsString(tag) || !tag->valuestring[0])
+				return gc_fail("invalid", "origin.tag must be a non-empty string");
+			r->tag = tag->valuestring;
+		}
 		channel = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(origin, "channel"));
 		if (!channel || (strcmp(channel, "stable") && strcmp(channel, "dev")))
 			return gc_fail("invalid", "origin.channel must be stable or dev");
@@ -1762,7 +2118,7 @@ static int scan_package(struct pkg *pk, struct manifest *m, struct scan *sc)
 	if (pk->e[ci].size > MAX_CHECKSUMS_BYTES)
 		return gc_fail("invalid", "%s has a CHECKSUMS larger than 4 MiB", pk->label);
 	mi = find_file(pk, MANIFEST, strlen(MANIFEST));
-	ei = find_file(pk, m->entry->str, m->entry->len);
+	ei = (m->entry && m->entry->len) ? find_file(pk, m->entry->str, m->entry->len) : (size_t) -1;
 	musl = m->target->len >= 5 && !memcmp(m->target->str + m->target->len - 5, "-musl", 5);
 	pk->sha = calloc(pk->n ? pk->n : 1, 32);
 	if (!pk->sha) {
@@ -1814,11 +2170,21 @@ static int scan_package(struct pkg *pk, struct manifest *m, struct scan *sc)
 	}
 	manifest_free(m);
 	*m = strict;
-	if (ei == (size_t) -1) {
+	if (m->rootfs && find_file(pk, m->rootfs->str, m->rootfs->len) == (size_t) -1) {
+		gc_fail("invalid", "%s's root filesystem (rootfs) %s is not a file in the package",
+			m->id->str, m->rootfs->str);
+		goto out;
+	}
+	if (m->payload && find_file(pk, m->payload->str, m->payload->len) == (size_t) -1) {
+		gc_fail("invalid", "%s's payload %s is not a file in the package",
+			m->id->str, m->payload->str);
+		goto out;
+	}
+	if (m->entry && m->entry->len && !m->runtime && !m->payload && ei == (size_t) -1) {
 		gc_fail("invalid", "%s has no entry file %s", pk->label, m->entry->str);
 		goto out;
 	}
-	if (musl && elf_needs_loader(&elf)) {
+	if (ei != (size_t) -1 && musl && elf_needs_loader(&elf)) {
 		gc_fail("target", "%s is a dynamically linked musl program; musl packages must be static",
 			m->id->str);
 		goto out;
@@ -1920,7 +2286,7 @@ static int unpack(struct pkg *pk, const struct manifest *m, ext2_ino_t stage)
 		}
 		if (make_dirs(stage, e->name, 1, &parent, &base))
 			return -1;
-		mode = e->executable || jv_eq(m->entry, e->name) ?
+		mode = e->executable || (m->entry && jv_eq(m->entry, e->name)) ?
 		       GC_PACKAGE_EXEC_MODE : GC_PACKAGE_FILE_MODE;
 		s.z = zip_stream(&pk->src, e, 1);
 		if (!s.z)
@@ -2017,17 +2383,17 @@ static int service_present(const struct dirs *d, const char *id)
 	return !a || !b;
 }
 
-static void cleanup(const struct dirs *d, int staged, int pending)
+static void cleanup(ext2_ino_t pkg_dir, ext2_ino_t store, int staged, int pending)
 {
 	struct gc_error saved = gc_err;
 	ext2_ino_t ino;
 
 	gc_clear_error();
-	if (staged && !look(d->apps, STAGING, &ino, NULL))
-		fsx_remove(d->apps, STAGING);
+	if (staged && pkg_dir && !look(pkg_dir, STAGING, &ino, NULL))
+		fsx_remove(pkg_dir, STAGING);
 	gc_clear_error();
-	if (pending && !look(d->store, "pending.json", &ino, NULL))
-		fsx_remove(d->store, "pending.json");
+	if (pending && store && !look(store, "pending.json", &ino, NULL))
+		fsx_remove(store, "pending.json");
 	gc_clear_error();
 	card_flush();
 	gc_err = saved;
@@ -2041,13 +2407,13 @@ static int install(const cJSON *args, cJSON **result)
 	struct scan sc;
 	struct manifest m, old;
 	struct store_state st;
-	struct origin neworigin;
+	struct origin neworigin, old_rt_origin;
 	struct ext2_inode_large inode;
 	struct sbuf b = { NULL, 0, 0 };
 	char before[48], *old_name = NULL, *profile = NULL, *target = NULL, *tier = NULL;
-	ext2_ino_t ino, stage, pdir = 0, sdir = 0;
-	int installed = 0, has_old = 0, backup = 0, recorded, staged = 0, pending = 0;
-	int starred = 0, rc = -1;
+	ext2_ino_t ino, pkg_dir = 0, other_dir = 0, stage, pdir = 0, sdir = 0;
+	int is_rt = 0, installed = 0, has_old = 0, backup = 0, had_old_rt_origin = 0;
+	int recorded, staged = 0, pending = 0, starred = 0, rc = -1;
 	unsigned long long needed;
 	long long free_bytes;
 	size_t idlen;
@@ -2058,6 +2424,7 @@ static int install(const cJSON *args, cJSON **result)
 	memset(&old, 0, sizeof(old));
 	memset(&st, 0, sizeof(st));
 	memset(&neworigin, 0, sizeof(neworigin));
+	memset(&old_rt_origin, 0, sizeof(old_rt_origin));
 	before[0] = 0;
 	if (parse_install(args, &r))
 		return -1;
@@ -2080,6 +2447,7 @@ static int install(const cJSON *args, cJSON **result)
 			r.app);
 		goto out;
 	}
+	is_rt = m.runtime;
 	{
 		ext2_ino_t dev = d.device;
 		cJSON *info;
@@ -2107,7 +2475,7 @@ static int install(const cJSON *args, cJSON **result)
 	if (scan_package(&pk, &m, &sc))
 		goto out;
 
-	/* 4. installed as a service */
+	/* 4. cross-kind conflicts and what is installed once recovery runs */
 	old_name = concat3(".old-", r.app, "");
 	switch (service_present(&d, r.app)) {
 	case 0:
@@ -2118,13 +2486,25 @@ static int install(const cJSON *args, cJSON **result)
 	default:
 		goto out;
 	}
-	/* What is installed, once recovery has run. */
-	switch (app_entry(&d, r.app, &ino, &inode, &backup)) {
+	other_dir = is_rt ? d.apps : d.runtimes;
+	switch (pkg_entry(other_dir, r.app, &ino, &inode, &backup)) {
+	case 1:
+		break;
+	case 0:
+		gc_fail("invalid", "%s is installed as %s; uninstall it first", r.app,
+			is_rt ? "an app" : "a runtime");
+		/* fall through */
+	default:
+		goto out;
+	}
+	pkg_dir = is_rt ? d.runtimes : d.apps;
+	switch (pkg_entry(pkg_dir, r.app, &ino, &inode, &backup)) {
 	case 1:
 		break;
 	case 0:
 		if (!LINUX_S_ISDIR(inode.i_mode)) {
-			gc_fail("invalid", "device/packages/apps/%s is not a folder", r.app);
+			gc_fail("invalid", "device/packages/%s/%s is not a folder",
+				is_rt ? "runtimes" : "apps", r.app);
 			goto out;
 		}
 		has_old = 1;
@@ -2141,6 +2521,18 @@ static int install(const cJSON *args, cJSON **result)
 			gc_fail("invalid", "%s is installed as a service; uninstall it first", r.app);
 			goto out;
 		}
+		if (installed && old.runtime != is_rt) {
+			gc_fail("invalid", "%s is installed as %s; uninstall it first", r.app,
+				old.runtime ? "a runtime" : "an app");
+			goto out;
+		}
+		if (is_rt) {
+			int lo = load_runtime_origin_dir(ino, &old_rt_origin);
+
+			if (lo < 0)
+				goto out;
+			had_old_rt_origin = !lo;
+		}
 		break;
 	default:
 		goto out;
@@ -2148,27 +2540,34 @@ static int install(const cJSON *args, cJSON **result)
 	if (store_state(&d, &st))
 		goto out;
 
-	/* 5. The origin. An install replaces the app with its ID whatever it
+	/* 5. The origin. An install replaces the package with its ID whatever it
 	 * came from (another repository, a renamed one or a file), as the
 	 * handheld's installer does since Gizlet OS 0.6.4: every profile keeps
 	 * its saves, and the new origin replaces the old record. */
 	if (r.has_origin) {
-		long i = origins_find(&st.origins, r.app);
+		const struct origin *prev = NULL;
 
-		/* What the Store and a newer launcher recorded stays, while the
-		 * repository does. */
 		neworigin.repo = json_new_string(r.repo);
-		if (i >= 0 && jv_eq(st.origins.o[i].repo, r.repo)) {
-			neworigin.category = st.origins.o[i].category ?
-					     json_copy(st.origins.o[i].category) : NULL;
-			neworigin.other = json_copy(st.origins.o[i].other);
+		if (is_rt) {
+			if (had_old_rt_origin && jv_eq(old_rt_origin.repo, r.repo))
+				prev = &old_rt_origin;
 		} else {
-			neworigin.other = json_new_object(1);
+			long idx = origins_find(&st.origins, r.app);
+
+			if (idx >= 0 && jv_eq(st.origins.o[idx].repo, r.repo))
+				prev = &st.origins.o[idx];
 		}
-		neworigin.has_rid = 1;
+		if (r.has_category)
+			neworigin.category = r.category ? json_new_string(r.category) : NULL;
+		else if (prev && prev->category)
+			neworigin.category = json_copy(prev->category);
+		neworigin.other = prev ? json_copy(prev->other) : json_new_object(1);
+		neworigin.has_rid = r.has_rid;
 		neworigin.rid = r.rid;
 		neworigin.version = json_new_stringn(m.version->str, m.version->len);
-		{
+		if (r.tag) {
+			neworigin.tag = json_new_string(r.tag);
+		} else {
 			char *tag = gc_xmalloc(m.version->len + 2);
 
 			tag[0] = 'v';
@@ -2179,10 +2578,10 @@ static int install(const cJSON *args, cJSON **result)
 		neworigin.sha256 = json_new_string(r.sha);
 		neworigin.dev = r.dev;
 	}
-	recorded = r.has_origin || origins_find(&st.origins, r.app) >= 0;
+	recorded = r.has_origin || (is_rt ? had_old_rt_origin : origins_find(&st.origins, r.app) >= 0);
 
 	/* 6. space, with the old version still there */
-	needed = sc.blocks + sc.dirs + 1 + (sc.files + sc.dirs) * 64 / FS->blocksize + 16;
+	needed = sc.blocks + sc.dirs + 2 + (sc.files + sc.dirs) * 64 / FS->blocksize + 16;
 	free_bytes = card_free_bytes();
 	if ((long long) (needed * FS->blocksize) > free_bytes) {
 		gc_fail_space((long long) (needed * FS->blocksize), free_bytes);
@@ -2192,7 +2591,7 @@ static int install(const cJSON *args, cJSON **result)
 	if (has_old && !backup) {
 		unsigned room;
 
-		if (room_beside(d.apps, r.app, &room))
+		if (room_beside(pkg_dir, r.app, &room))
 			goto out;
 		if (room < grow(idlen, idlen + 5)) {
 			gc_fail("unsupported",
@@ -2200,9 +2599,18 @@ static int install(const cJSON *args, cJSON **result)
 			goto out;
 		}
 	}
-	if (check_atomic_room(d.store, "origins.json", dirblk_need(strlen("pending.json"))))
-		goto out;
-	if (r.favorite) {
+	if ((!is_rt && recorded) || st.commit) {
+		if (check_atomic_room(d.store, "origins.json", dirblk_need(strlen("pending.json"))))
+			goto out;
+	}
+	if (st.rt_commit && st.rt_has_origin && d.runtimes) {
+		ext2_ino_t rdir;
+		int lr = look(d.runtimes, st.rt_id->str, &rdir, NULL);
+
+		if (lr < 0 || (!lr && check_atomic_room(rdir, "origin.json", 0)))
+			goto out;
+	}
+	if (!is_rt && r.favorite) {
 		if (stars_dir(&d, &profile, &pdir, &sdir) || (sdir && check_atomic_room(sdir, "inbox-stars", 0)))
 			goto out;
 	}
@@ -2216,56 +2624,69 @@ static int install(const cJSON *args, cJSON **result)
 	/* 8. pending.json, in device/store */
 	if (!d.store && fsx_mkdir(d.device, "store", 0700, 0, &d.store))
 		goto fail;
-	pending_text(r.app, r.has_origin ? &neworigin : NULL, installed ? before : NULL, &b);
+	pending_text(r.app, r.has_origin ? &neworigin : NULL, installed ? before : NULL, is_rt, &b);
 	pending = 1;
 	if (fsx_write_atomic(d.store, "pending.json", b.s, b.len))
 		goto fail;
 	/* 9. unpacking into the staging folder, its entry placed where it can
 	 * be renamed to <id> in one write */
-	if ((!d.packages && fsx_mkdir(d.device, "packages", GC_PACKAGES_MODE, 0, &d.packages)) ||
-	    (!d.apps && fsx_mkdir(d.packages, "apps", GC_PACKAGES_MODE, 0, &d.apps)))
+	if (!d.packages && fsx_mkdir(d.device, "packages", GC_PACKAGES_MODE, 0, &d.packages))
 		goto fail;
-	if (dirblk_unindex(d.apps))
+	if (is_rt) {
+		if (!d.runtimes && fsx_mkdir(d.packages, "runtimes", GC_PACKAGES_MODE, 0, &d.runtimes))
+			goto fail;
+		pkg_dir = d.runtimes;
+	} else {
+		if (!d.apps && fsx_mkdir(d.packages, "apps", GC_PACKAGES_MODE, 0, &d.apps))
+			goto fail;
+		pkg_dir = d.apps;
+	}
+	if (dirblk_unindex(pkg_dir))
 		goto fail;
-	if (dirblk_pick(d.apps, dirblk_need(idlen > strlen(STAGING) ? idlen : strlen(STAGING)) +
+	if (dirblk_pick(pkg_dir, dirblk_need(idlen > strlen(STAGING) ? idlen : strlen(STAGING)) +
 			grow(idlen, idlen + 5), &blk))
 		goto fail;
 	staged = 1;
-	if (fsx_mkdir_at(d.apps, STAGING, GC_PACKAGE_DIR_MODE, 0, &stage, blk))
+	if (fsx_mkdir_at(pkg_dir, STAGING, GC_PACKAGE_DIR_MODE, 0, &stage, blk))
 		goto fail;
 	if (unpack(&pk, &m, stage) || stamp_new(stage, installed ? before : NULL))
 		goto fail;
 	/* 10. into place */
-	if (has_old && fsx_rename(d.apps, r.app, old_name))
+	if (has_old && fsx_rename(pkg_dir, r.app, old_name))
 		goto fail;
-	if (fsx_rename(d.apps, STAGING, r.app)) {
+	if (fsx_rename(pkg_dir, STAGING, r.app)) {
 		struct gc_error saved = gc_err;
 
 		gc_clear_error();
 		if (has_old)
-			fsx_rename(d.apps, old_name, r.app);
+			fsx_rename(pkg_dir, old_name, r.app);
 		gc_err = saved;
 		goto fail;
 	}
 	staged = 0;
-	if (has_old && fsx_remove(d.apps, old_name))
+	if (has_old && fsx_remove(pkg_dir, old_name))
 		goto flush;
 	/* 11. its origin, then pending.json goes */
-	if (r.has_origin) {
-		struct origin copy;
-
-		origin_copy(&copy, &neworigin);
-		origins_put(&st.origins, json_new_string(r.app), &copy);
+	if (is_rt) {
+		if (recorded && write_runtime_origin(pkg_dir, r.app, r.has_origin, &neworigin))
+			goto flush;
 	} else {
-		origins_remove(&st.origins, r.app);
+		if (r.has_origin) {
+			struct origin copy;
+
+			origin_copy(&copy, &neworigin);
+			origins_put(&st.origins, json_new_string(r.app), &copy);
+		} else {
+			origins_remove(&st.origins, r.app);
+		}
+		if (recorded && write_origins(&d, &st.origins))
+			goto flush;
 	}
-	if (recorded && write_origins(&d, &st.origins))
-		goto flush;
 	pending = 0;
 	if (fsx_remove(d.store, "pending.json"))
 		goto flush;
 	/* 12. the star */
-	if (r.favorite) {
+	if (!is_rt && r.favorite) {
 		ext2_ino_t dir = profile ? sdir : d.device;
 
 		if (profile && !dir && pdir && fsx_mkdir(pdir, "launcher", 0700, 0, &dir))
@@ -2289,7 +2710,7 @@ static int install(const cJSON *args, cJSON **result)
 	rc = 0;
 	goto out;
 fail:
-	cleanup(&d, staged, pending);
+	cleanup(pkg_dir, d.store, staged, pending);
 	goto out;
 flush:
 	{
@@ -2306,7 +2727,8 @@ out:
 	free(target);
 	free(tier);
 	origin_free(&neworigin);
-	origins_free(&st.origins);
+	origin_free(&old_rt_origin);
+	store_state_free(&st);
 	manifest_free(&m);
 	manifest_free(&old);
 	pkg_close(&pk);
@@ -2318,7 +2740,301 @@ int op_install(const cJSON *args, cJSON **result)
 	return install(args, result);
 }
 
-/* ---- uninstall ---- */
+/* ---- uninstall and runtime refcount GC ---- */
+
+struct pkg_node {
+	char *id;
+	char *origin_repo;
+	struct manifest m;
+};
+
+static void free_pkg_nodes(struct pkg_node *nodes, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		free(nodes[i].id);
+		free(nodes[i].origin_repo);
+		manifest_free(&nodes[i].m);
+	}
+	free(nodes);
+}
+
+static int cmp_cstr(const void *a, const void *b)
+{
+	return strcmp(*(const char *const *) a, *(const char *const *) b);
+}
+
+static int scan_pkg_nodes(ext2_ino_t dir, int expect_service, int expect_runtime,
+			  int read_origin, int allow_backup, struct pkg_node **out,
+			  size_t *count)
+{
+	struct fsx_entry *e;
+	struct pkg_node *nodes = NULL;
+	size_t n, i, cap = 0, used = 0;
+
+	*out = NULL;
+	*count = 0;
+	if (!dir)
+		return 0;
+	if (fsx_list(dir, &e, &n))
+		return -1;
+	for (i = 0; i < n; i++) {
+		const char *id = e[i].name;
+		ext2_ino_t ino = e[i].ino;
+		struct ext2_inode_large inode;
+		struct manifest m;
+		char stamp[48];
+		int rc;
+
+		if (!strncmp(id, ".old-", 5) && allow_backup) {
+			ext2_ino_t live;
+
+			id += 5;
+			if (!app_id_ok(id, strlen(id)))
+				continue;
+			rc = look(dir, id, &live, NULL);
+			if (rc < 0)
+				goto err;
+			if (!rc)
+				continue;
+		} else if (!app_id_ok(id, strlen(id))) {
+			continue;
+		}
+		if (fsx_read_inode(ino, &inode))
+			goto err;
+		if (!LINUX_S_ISDIR(inode.i_mode))
+			continue;
+		rc = load_app(ino, id, &m, stamp);
+		if (rc < 0)
+			goto err;
+		if (rc)
+			continue;
+		if (m.service != expect_service || m.runtime != expect_runtime) {
+			manifest_free(&m);
+			continue;
+		}
+		if (used == cap) {
+			cap = cap ? cap * 2 : 8;
+			nodes = realloc(nodes, cap * sizeof(*nodes));
+			if (!nodes) {
+				fputs("gizlet-card: out of memory\n", stderr);
+				exit(1);
+			}
+		}
+		nodes[used].id = gc_strdup(id);
+		nodes[used].origin_repo = NULL;
+		nodes[used].m = m;
+		if (read_origin) {
+			struct origin o;
+			int lo = load_runtime_origin_dir(ino, &o);
+
+			if (lo < 0) {
+				used++;
+				goto err;
+			}
+			if (!lo) {
+				nodes[used].origin_repo = gc_strdup(o.repo->str);
+				origin_free(&o);
+			}
+		}
+		used++;
+	}
+	fsx_free_list(e, n);
+	*out = nodes;
+	*count = used;
+	return 0;
+err:
+	fsx_free_list(e, n);
+	free_pkg_nodes(nodes, used);
+	return -1;
+}
+
+static int rt_matches_spec(const struct pkg_node *rt, const struct jv *spec)
+{
+	if (!spec || spec->type != JV_STR)
+		return 0;
+	if (!strcmp(rt->id, spec->str))
+		return 1;
+	return rt->origin_repo && rust_eq_ignore_ascii_case(rt->origin_repo, spec->str);
+}
+
+static void mark_from_manifest(const struct manifest *m, const struct pkg_node *rts,
+			       size_t nrt, unsigned char *seen, size_t *queue, size_t *qlen)
+{
+	size_t i, j;
+
+	if (m->runner) {
+		for (j = 0; j < nrt; j++)
+			if (!seen[j] && rt_matches_spec(&rts[j], m->runner)) {
+				seen[j] = 1;
+				queue[(*qlen)++] = j;
+			}
+	}
+	if (m->runtimes) {
+		for (i = 0; i < m->runtimes->n; i++)
+			for (j = 0; j < nrt; j++)
+				if (!seen[j] && rt_matches_spec(&rts[j], m->runtimes->items[i])) {
+					seen[j] = 1;
+					queue[(*qlen)++] = j;
+				}
+	}
+}
+
+static void expand_rt_queue(const struct pkg_node *rts, size_t nrt, unsigned char *seen,
+			    size_t *queue, size_t *qlen)
+{
+	size_t head = 0;
+
+	while (head < *qlen) {
+		size_t idx = queue[head++];
+
+		mark_from_manifest(&rts[idx].m, rts, nrt, seen, queue, qlen);
+	}
+}
+
+/* Returns sorted unique consumer IDs referencing `rt_id` directly or transitively. */
+static int runtime_dependents(const struct dirs *d, const char *rt_id,
+			      char ***deps_out, size_t *count_out)
+{
+	struct pkg_node *apps = NULL, *svcs = NULL, *rts = NULL;
+	size_t napps = 0, nsvcs = 0, nrts = 0, target = (size_t) -1, i;
+	unsigned char *seen = NULL;
+	size_t *queue = NULL;
+	char **deps = NULL;
+	size_t ndeps = 0, cap = 0;
+	int rc = -1;
+
+	*deps_out = NULL;
+	*count_out = 0;
+	if (!d->runtimes)
+		return 0;
+	if (scan_pkg_nodes(d->runtimes, 0, 1, 1, 1, &rts, &nrts) ||
+	    scan_pkg_nodes(d->apps, 0, 0, 0, 1, &apps, &napps) ||
+	    scan_pkg_nodes(d->services, 1, 0, 0, 0, &svcs, &nsvcs))
+		goto out;
+	for (i = 0; i < nrts; i++)
+		if (!strcmp(rts[i].id, rt_id)) {
+			target = i;
+			break;
+		}
+	if (target == (size_t) -1) {
+		rc = 0;
+		goto out;
+	}
+	seen = gc_xmalloc(nrts);
+	queue = gc_xmalloc(nrts * sizeof(*queue));
+	for (i = 0; i < napps + nsvcs; i++) {
+		const struct pkg_node *pkg = i < napps ? &apps[i] : &svcs[i - napps];
+		size_t qlen = 0;
+
+		memset(seen, 0, nrts);
+		mark_from_manifest(&pkg->m, rts, nrts, seen, queue, &qlen);
+		expand_rt_queue(rts, nrts, seen, queue, &qlen);
+		if (seen[target]) {
+			if (ndeps == cap) {
+				cap = cap ? cap * 2 : 8;
+				deps = realloc(deps, cap * sizeof(*deps));
+				if (!deps) {
+					fputs("gizlet-card: out of memory\n", stderr);
+					exit(1);
+				}
+			}
+			deps[ndeps++] = gc_strdup(pkg->id);
+		}
+	}
+	if (ndeps > 1)
+		qsort(deps, ndeps, sizeof(*deps), cmp_cstr);
+	*deps_out = deps;
+	*count_out = ndeps;
+	rc = 0;
+out:
+	free(seen);
+	free(queue);
+	free_pkg_nodes(apps, napps);
+	free_pkg_nodes(svcs, nsvcs);
+	free_pkg_nodes(rts, nrts);
+	return rc;
+}
+
+/* Removes unreferenced runtimes under device/packages/runtimes/. */
+static int gc_runtimes(const struct dirs *d, char ***removed_out, size_t *count_out)
+{
+	struct pkg_node *apps = NULL, *svcs = NULL, *rts = NULL;
+	size_t napps = 0, nsvcs = 0, nrts = 0, i, qlen = 0, nrm = 0;
+	unsigned char *seen = NULL;
+	size_t *queue = NULL;
+	char **removed = NULL;
+	int rc = -1;
+
+	*removed_out = NULL;
+	*count_out = 0;
+	if (!d->runtimes)
+		return 0;
+	if (scan_pkg_nodes(d->runtimes, 0, 1, 1, 0, &rts, &nrts))
+		goto out;
+	if (!nrts) {
+		rc = 0;
+		goto out;
+	}
+	if (scan_pkg_nodes(d->apps, 0, 0, 0, 0, &apps, &napps) ||
+	    scan_pkg_nodes(d->services, 1, 0, 0, 0, &svcs, &nsvcs))
+		goto out;
+	seen = calloc(nrts, 1);
+	queue = gc_xmalloc(nrts * sizeof(*queue));
+	removed = gc_xmalloc(nrts * sizeof(*removed));
+	if (!seen) {
+		fputs("gizlet-card: out of memory\n", stderr);
+		exit(1);
+	}
+	for (i = 0; i < napps + nsvcs; i++) {
+		const struct pkg_node *pkg = i < napps ? &apps[i] : &svcs[i - napps];
+
+		mark_from_manifest(&pkg->m, rts, nrts, seen, queue, &qlen);
+	}
+	expand_rt_queue(rts, nrts, seen, queue, &qlen);
+	for (i = 0; i < nrts; i++) {
+		size_t idlen = strlen(rts[i].id);
+		char *trash;
+		unsigned room;
+
+		if (seen[i])
+			continue;
+		trash = concat3(".remove-", rts[i].id, TRASH_SUFFIX);
+		if (room_beside(d->runtimes, rts[i].id, &room)) {
+			free(trash);
+			goto out;
+		}
+		if (room < grow(idlen, strlen(trash))) {
+			free(trash);
+			continue;
+		}
+		if (fsx_rename(d->runtimes, rts[i].id, trash) || fsx_remove(d->runtimes, trash)) {
+			free(trash);
+			goto out;
+		}
+		free(trash);
+		removed[nrm++] = gc_strdup(rts[i].id);
+	}
+	if (nrm > 1)
+		qsort(removed, nrm, sizeof(*removed), cmp_cstr);
+	*removed_out = removed;
+	*count_out = nrm;
+	removed = NULL;
+	rc = 0;
+out:
+	if (removed) {
+		for (i = 0; i < nrm; i++)
+			free(removed[i]);
+		free(removed);
+	}
+	free(seen);
+	free(queue);
+	free_pkg_nodes(apps, napps);
+	free_pkg_nodes(svcs, nsvcs);
+	free_pkg_nodes(rts, nrts);
+	return rc;
+}
 
 int op_uninstall(const cJSON *args, cJSON **result)
 {
@@ -2326,33 +3042,60 @@ int op_uninstall(const cJSON *args, cJSON **result)
 	struct store_state st;
 	struct manifest m;
 	struct dirs d;
-	char stamp[48], *old_name, *trash;
-	const char *app;
-	ext2_ino_t ino;
-	int backup, rc;
-	size_t idlen;
+	const cJSON *kind_arg;
+	char stamp[48], *old_name = NULL, *trash = NULL;
+	const char *app, *want_kind = NULL;
+	char **gc_list = NULL, **deps = NULL;
+	size_t gc_count = 0, dep_count = 0, idlen, i;
+	ext2_ino_t ino, target_dir = 0;
+	int is_rt = 0, backup = 0, app_rc, rt_rc, svc_rc, rc = -1;
 	unsigned room;
 
 	if (app_arg(args, &app))
 		return -1;
+	kind_arg = cJSON_GetObjectItemCaseSensitive(args, "kind");
+	if (kind_arg && !cJSON_IsNull(kind_arg)) {
+		want_kind = cJSON_GetStringValue(kind_arg);
+		if (!want_kind ||
+		    (strcmp(want_kind, "app") && strcmp(want_kind, "runtime") &&
+		     strcmp(want_kind, "service")))
+			return gc_fail("invalid", "kind must be app, service, or runtime");
+		if (!strcmp(want_kind, "service"))
+			return gc_fail("unsupported", "%s is a service; services are uninstalled through the inbox", app);
+	}
 	idlen = strlen(app);
 	if (card_open() || card_can_write() || open_dirs(&d))
 		return -1;
-	rc = app_entry(&d, app, &ino, &inode, &backup);
-	if (rc < 0)
+	app_rc = pkg_entry(d.apps, app, &ino, &inode, &backup);
+	if (app_rc < 0)
 		return -1;
-	if (rc) {
-		rc = service_present(&d, app);
-		if (rc < 0)
+	if (!app_rc) {
+		if (want_kind && strcmp(want_kind, "app"))
+			return gc_fail("invalid", "%s is an app, not a %s", app, want_kind);
+		if (!LINUX_S_ISDIR(inode.i_mode))
+			return gc_fail("invalid", "device/packages/apps/%s is not a folder", app);
+		target_dir = d.apps;
+	} else {
+		svc_rc = service_present(&d, app);
+		if (svc_rc < 0)
 			return -1;
-		if (rc)
+		if (svc_rc)
 			return gc_fail("unsupported", "%s is a service; services are uninstalled through the inbox", app);
-		*result = cJSON_CreateObject();
-		cJSON_AddBoolToObject(*result, "removed", 0);
-		return 0;
+		rt_rc = pkg_entry(d.runtimes, app, &ino, &inode, &backup);
+		if (rt_rc < 0)
+			return -1;
+		if (rt_rc) {
+			*result = cJSON_CreateObject();
+			cJSON_AddBoolToObject(*result, "removed", 0);
+			return 0;
+		}
+		if (want_kind && strcmp(want_kind, "runtime"))
+			return gc_fail("invalid", "%s is a runtime, not an %s", app, want_kind);
+		if (!LINUX_S_ISDIR(inode.i_mode))
+			return gc_fail("invalid", "device/packages/runtimes/%s is not a folder", app);
+		is_rt = 1;
+		target_dir = d.runtimes;
 	}
-	if (!LINUX_S_ISDIR(inode.i_mode))
-		return gc_fail("invalid", "device/packages/apps/%s is not a folder", app);
 	rc = load_app(ino, app, &m, stamp);
 	if (rc < 0)
 		return -1;
@@ -2360,13 +3103,30 @@ int op_uninstall(const cJSON *args, cJSON **result)
 		return gc_fail("invalid", "%s is installed, but its manifest does not load; the handheld cannot remove it either",
 			       app);
 	manifest_free(&m);
+	memset(&st, 0, sizeof(st));
+	rc = -1;
 	old_name = concat3(".old-", app, "");
 	trash = concat3(".remove-", app, TRASH_SUFFIX);
-	rc = -1;
+	if (is_rt) {
+		if (runtime_dependents(&d, app, &deps, &dep_count))
+			goto out;
+		if (dep_count > 0) {
+			struct sbuf sb = { NULL, 0, 0 };
+
+			for (i = 0; i < dep_count; i++) {
+				if (i > 0)
+					sbuf_add(&sb, ", ", 2);
+				sbuf_add(&sb, deps[i], strlen(deps[i]));
+			}
+			gc_fail("invalid", "%s is required by %s", app, sb.s);
+			sbuf_free(&sb);
+			goto out;
+		}
+	}
 	if (store_state(&d, &st))
 		goto out;
 	/* The rename to .remove-<id>-gizlet-card is one block write. */
-	if (room_beside(d.apps, backup ? old_name : app, &room))
+	if (room_beside(target_dir, backup ? old_name : app, &room))
 		goto out;
 	if (backup)
 		room += dirblk_need(idlen + 5) - dirblk_need(idlen);
@@ -2375,8 +3135,15 @@ int op_uninstall(const cJSON *args, cJSON **result)
 			app);
 		goto out;
 	}
-	if (check_atomic_room(d.store, "origins.json", 0))
+	if (!is_rt && check_atomic_room(d.store, "origins.json", 0))
 		goto out;
+	if (st.rt_commit && st.rt_has_origin && d.runtimes && strcmp(st.rt_id->str, app)) {
+		ext2_ino_t rdir;
+		int lr = look(d.runtimes, st.rt_id->str, &rdir, NULL);
+
+		if (lr < 0 || (!lr && check_atomic_room(rdir, "origin.json", 0)))
+			goto out;
+	}
 	if (card_begin_write())
 		goto out;
 	/*
@@ -2386,17 +3153,31 @@ int op_uninstall(const cJSON *args, cJSON **result)
 	 * gone (which nothing reads); this way only a cut during the rewrite
 	 * does. Recovery deletes .remove-* either way.
 	 */
-	if (recover(&d, &st) ||
-	    (!d.store && fsx_mkdir(d.device, "store", 0700, 0, &d.store)) ||
-	    fsx_rename(d.apps, app, trash))
+	if (recover(&d, &st))
 		goto fail;
-	origins_remove(&st.origins, app);
-	if (write_origins(&d, &st.origins) || fsx_remove(d.apps, trash))
+	if (!is_rt && !d.store && fsx_mkdir(d.device, "store", 0700, 0, &d.store))
+		goto fail;
+	if (fsx_rename(target_dir, app, trash))
+		goto fail;
+	if (!is_rt) {
+		origins_remove(&st.origins, app);
+		if (write_origins(&d, &st.origins))
+			goto fail;
+	}
+	if (fsx_remove(target_dir, trash))
+		goto fail;
+	if (!is_rt && gc_runtimes(&d, &gc_list, &gc_count))
 		goto fail;
 	if (card_flush())
 		goto out;
 	*result = cJSON_CreateObject();
 	cJSON_AddBoolToObject(*result, "removed", 1);
+	if (gc_count > 0) {
+		cJSON *arr = cJSON_AddArrayToObject(*result, "gc_runtimes");
+
+		for (i = 0; i < gc_count; i++)
+			cJSON_AddItemToArray(arr, cJSON_CreateString(gc_list[i]));
+	}
 	rc = 0;
 	goto out;
 fail:
@@ -2408,7 +3189,13 @@ fail:
 		gc_err = saved;
 	}
 out:
-	origins_free(&st.origins);
+	for (i = 0; i < dep_count; i++)
+		free(deps[i]);
+	free(deps);
+	for (i = 0; i < gc_count; i++)
+		free(gc_list[i]);
+	free(gc_list);
+	store_state_free(&st);
 	free(old_name);
 	free(trash);
 	return rc;

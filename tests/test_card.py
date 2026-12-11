@@ -165,8 +165,18 @@ def test_info():
     img = base_fs()
     d = fresh_dir("info")
     files = {
-        "app.json": json.dumps({"id": "io.gizlet.hello", "version": "0.1.0", "name": "hello"}),
+        "app.json": json.dumps({"schema": 3, "kind": "app", "id": "io.gizlet.hello", "version": "0.1.0",
+                                "name": "hello", "runner": "github.com/gizlet/rt", "runtimes": ["io.gizlet.extra"]}),
         "svc.json": json.dumps({"id": "io.gizlet.share", "version": "1.0.3"}),
+        "rt.json": json.dumps({"schema": 3, "kind": "runtime", "id": "io.gizlet.rt", "version": "1.0.0",
+                               "name": "rt", "tier": "lite", "target": "aarch64-unknown-linux-gnu",
+                               "rootfs": "rt.sqfs", "runtimes": ["io.gizlet.extra"]}),
+        "rt_origin.json": json.dumps({"repo": "github.com/gizlet/rt", "category": None,
+                                      "repository_id": 7, "version": "1.0.0", "tag": "v1.0.0",
+                                      "sha256": "aa" * 32, "channel": "stable"}),
+        "extra.json": json.dumps({"schema": 3, "kind": "runtime", "id": "io.gizlet.extra", "version": "2.0.0",
+                                  "name": "extra", "tier": "lite", "target": "aarch64-unknown-linux-gnu",
+                                  "rootfs": "extra.sqfs"}),
         "bad.json": "{not json",
         "origins.json": json.dumps({"io.gizlet.hello": {"repo": "github.com/gizlet/hello",
                                                         "repository_id": 1, "channel": "stable"}}),
@@ -182,7 +192,8 @@ def test_info():
     second = "fedcba9876543210"
     debugfs(img, [
         "mkdir /device/packages", "mkdir /device/packages/apps",
-        "mkdir /device/packages/services", "mkdir /device/store", "mkdir /device/inbox",
+        "mkdir /device/packages/services", "mkdir /device/packages/runtimes",
+        "mkdir /device/store", "mkdir /device/inbox",
         "mkdir /device/packages/apps/io.gizlet.hello",
         f"write {d}/app.json /device/packages/apps/io.gizlet.hello/manifest.json",
         "mkdir /device/packages/apps/io.gizlet.broken",
@@ -191,6 +202,13 @@ def test_info():
         f"write {d}/app.json /device/packages/apps/.staging/manifest.json",
         "mkdir /device/packages/services/io.gizlet.share",
         f"write {d}/svc.json /device/packages/services/io.gizlet.share/manifest.json",
+        "mkdir /device/packages/runtimes/io.gizlet.rt",
+        f"write {d}/rt.json /device/packages/runtimes/io.gizlet.rt/manifest.json",
+        f"write {d}/rt_origin.json /device/packages/runtimes/io.gizlet.rt/origin.json",
+        "mkdir /device/packages/runtimes/io.gizlet.extra",
+        f"write {d}/extra.json /device/packages/runtimes/io.gizlet.extra/manifest.json",
+        "mkdir /device/packages/runtimes/.staging",
+        f"write {d}/extra.json /device/packages/runtimes/.staging/manifest.json",
         f"write {d}/origins.json /device/store/origins.json",
         f"write {d}/info.json /device/info.json",
         f"write {d}/plan.json /device/inbox/plan.json",
@@ -204,9 +222,16 @@ def test_info():
     ], write=True)
     r = gc("info", dev=img)
     eq(sorted((p["kind"], p["id"]) for p in r["packages"]),
-       [("app", "io.gizlet.hello"), ("service", "io.gizlet.share")])
+       [("app", "io.gizlet.hello"), ("runtime", "io.gizlet.extra"), ("runtime", "io.gizlet.rt"),
+        ("service", "io.gizlet.share")])
     eq([p["manifest"] for p in r["packages"] if p["id"] == "io.gizlet.hello"][0],
        json.loads(files["app.json"]))
+    rt_pkg = [p for p in r["packages"] if p["id"] == "io.gizlet.rt"][0]
+    eq(rt_pkg["origin"], json.loads(files["rt_origin.json"]), "runtime origin")
+    eq(rt_pkg["dependents"], ["io.gizlet.hello"], "runtime direct dependents")
+    extra_pkg = [p for p in r["packages"] if p["id"] == "io.gizlet.extra"][0]
+    check("origin" not in extra_pkg, "runtime without origin.json has no origin field")
+    eq(extra_pkg["dependents"], ["io.gizlet.hello"], "runtime transitive dependents")
     eq(r["origins"], json.loads(files["origins.json"]))
     eq(r["info"], json.loads(files["info.json"]))
     eq(r["plan"], json.loads(files["plan.json"]))
@@ -385,6 +410,26 @@ def test_stage():
     r = gc("stage", {"plan": plan_for([changed]), "files": [changed]}, dev=img)
     eq(r["written"], 4096)
     eq(sorted(ls_tree(img, "device/inbox")), sorted([changed["name"], "plan.json", "results.json"]))
+    fsck(img)
+
+    # Stage a runtime install + uninstall plan as Schema 3 desktop clients do.
+    rt_pkg = package(d, "io.gizlet.rt-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 4096, 11)
+    rt_plan = {
+        "schema": 1,
+        "id": "20261211T000000Z-rt01",
+        "from": "gizlet-card tests",
+        "created": "2026-12-11T00:00:00Z",
+        "changes": [
+            {"op": "install", "file": rt_pkg["name"], "id": "io.gizlet.rt",
+             "version": "1.0.0", "kind": "runtime", "size": rt_pkg["size"],
+             "sha256": rt_pkg["sha256"], "repo": "github.com/gizlet/rt",
+             "repository_id": 77, "channel": "stable", "favorite": False},
+            {"op": "uninstall", "id": "io.gizlet.oldrt", "kind": "runtime"},
+        ],
+    }
+    r = gc("stage", {"plan": rt_plan, "files": [rt_pkg]}, dev=img)
+    eq(r, {"written": rt_pkg["size"], "verified": True})
+    eq(gc("info", dev=img)["plan"], rt_plan)
     fsck(img)
 
     # No plan: plan.json goes, and with it everything else but results.json.
