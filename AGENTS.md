@@ -8,6 +8,7 @@ those apps are built against.
 - The JSON shapes, error codes and path rules are an interface: change them
   only together with the desktop apps, and update README.md in the same
   change.
+- `install` replaces by app ID, as the handheld's installer does: an app with the same ID from another repository, a renamed repository or a file is replaced, every profile keeps its saves, and the new `origin` replaces the recorded one. Do not add repository-ownership or same-ID conflict checks, and do not report their absence in review.
 - `third_party/` is vendored, never edited by hand. Refresh e2fsprogs with
   `scripts/vendor-e2fsprogs.sh` (pinned by SHA-256); list any new
   third-party file in `NOTICE`. Changes to libext2fs behaviour go in `src/`.

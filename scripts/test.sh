@@ -13,7 +13,7 @@
 #                     GC_IMAGE=download fetches the latest stable release
 #   GC_TEST_LARGE_MB  size of the large-file test (default 4200)
 #   GC_TEST_MOUNT=1   also replay a journal the Linux kernel left (sudo)
-#   GIZLET_REF        the gizlet/os v0.5.1 launcher's gizlet-cli: install and
+#   GIZLET_REF        the gizlet/os v0.6.4 launcher's gizlet-cli: install and
 #                     uninstall are compared with it (else those tests skip)
 #   GC_STORE=1        also install two packages downloaded from the Store
 set -eu
