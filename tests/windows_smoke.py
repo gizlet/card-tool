@@ -98,17 +98,43 @@ def write_package(path, size):
     return sha256(path), size + 2
 
 
-def write_app_package(path, app, version):
+def write_runtime_package(path, runtime_id, version):
+    """A Schema 3 runtime .gzl with rootfs and no entry."""
+    files = {"runtime.sqfs": (b"hsqs" + os.urandom(8192), 0o644),
+             "manifest.json": (json.dumps({"schema": 3, "kind": "runtime", "id": runtime_id,
+                                           "name": "Smoke Runtime", "version": version, "tier": "lite",
+                                           "target": "aarch64-unknown-linux-gnu",
+                                           "rootfs": "runtime.sqfs",
+                                           "mount_names": ["runtime.sqfs"]}).encode(), 0o644)}
+    sums = "".join(f"{hashlib.sha256(d).hexdigest()}  {n}\n" for n, (d, m) in files.items())
+    files["CHECKSUMS"] = (sums.encode(), 0o644)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        for n, (d, m) in files.items():
+            zi = zipfile.ZipInfo(n, date_time=(2026, 12, 7, 0, 0, 0))
+            zi.create_system = 3
+            zi.external_attr = (0o100000 | m) << 16
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(zi, d)
+    want = {n: [hashlib.sha256(d).hexdigest(), 0o644] for n, (d, m) in files.items()}
+    with open(path, "rb") as f:
+        return f.read(), want
+
+
+def write_app_package(path, app, version, extra_mf=None):
     """A .gzl the handheld installs: Unix modes, manifest.json, CHECKSUMS.
     Returns its bytes, {path: (sha256, mode once installed)} and the bytes
     of its files."""
+    mf = {"id": app, "name": "Smoke", "version": version,
+          "tier": "lite", "target": "aarch64-unknown-linux-gnu",
+          "entry": "bin/run"}
+    if extra_mf:
+        mf.update(extra_mf)
     files = {"bin/run": (b"#!/bin/sh\necho " + version.encode() + b"\n", 0o644),
              "lib/data.bin": (os.urandom(300000), 0o600),
              "tool": (b"tool", 0o755),
              "docs/读我.txt": ("你好".encode(), 0o644),
-             "manifest.json": (json.dumps({"id": app, "name": "Smoke", "version": version,
-                                           "tier": "lite", "target": "aarch64-unknown-linux-gnu",
-                                           "entry": "bin/run"}).encode(), 0o644)}
+             "manifest.json": (json.dumps(mf).encode(), 0o644)}
     sums = "".join(f"{hashlib.sha256(d).hexdigest()}  {n}\n" for n, (d, m) in files.items())
     files["CHECKSUMS"] = (sums.encode(), 0o644)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -129,9 +155,20 @@ def install_tests(card, work, summary):
     """install and uninstall: apps straight into device/packages/apps."""
     origin = {"repo": "github.com/gizlet/smoke", "repository_id": 1, "channel": "stable"}
     summary["apps"], summary["removed_apps"], summary["origins"] = {}, [], {}
+    summary["runtimes"], summary["removed_runtimes"], summary["runtime_origins"] = {}, [], {}
+    rt_origin = {"repo": "github.com/gizlet/smoke-rt", "repository_id": 2, "channel": "stable"}
+    rt_pkg = os.path.join(work, "apps", "io.gizlet.smoke-rt.gzl")
+    rt_data, rt_want = write_runtime_package(rt_pkg, "io.gizlet.smoke-rt", "1.0.0")
+    r = card.run("install", {"app": "io.gizlet.smoke-rt", "src": rt_pkg, "size": len(rt_data),
+                             "sha256": hashlib.sha256(rt_data).hexdigest(), "origin": rt_origin})
+    expect((r["id"], r["version"], r["files"], r["replaced"], r["starred"]) ==
+           ("io.gizlet.smoke-rt", "1.0.0", 3, None, False), f"install runtime: {r}")
+    summary["runtimes"]["io.gizlet.smoke-rt"] = rt_want
+    summary["runtime_origins"]["io.gizlet.smoke-rt"] = rt_origin["repo"]
     for app, version in (("io.gizlet.smoke-one", "1.0.0"), ("io.gizlet.smoke-two", "2.0.0")):
         pkg = os.path.join(work, "apps", app + ".gzl")
-        data, want, _ = write_app_package(pkg, app, version)
+        extra_mf = {"schema": 3, "kind": "app", "runtimes": ["github.com/gizlet/smoke-rt"]} if app.endswith("two") else None
+        data, want, _ = write_app_package(pkg, app, version, extra_mf=extra_mf)
         r = card.run("install", {"app": app, "src": pkg, "size": len(data),
                                  "sha256": hashlib.sha256(data).hexdigest(),
                                  "origin": origin if app.endswith("one") else None, "favorite": True})
@@ -151,12 +188,15 @@ def install_tests(card, work, summary):
     ])
     expect((results[0]["id"], results[0]["replaced"]) == ("io.gizlet.smoke-one", "1.0.0"),
            f"update: {results[0]}")
-    expect(results[1] == {"removed": True} and results[2] == {"removed": False},
+    expect(results[1] == {"removed": True, "gc_runtimes": ["io.gizlet.smoke-rt"]} and
+           results[2] == {"removed": False},
            f"uninstall: {results[1:3]}")
     expect(progress, "install progress")
     summary["apps"]["io.gizlet.smoke-one"] = want
     del summary["apps"]["io.gizlet.smoke-two"]
     summary["removed_apps"].append("io.gizlet.smoke-two")
+    del summary["runtimes"]["io.gizlet.smoke-rt"]
+    summary["removed_runtimes"].append("io.gizlet.smoke-rt")
     pkgs = {p["id"]: p for p in results[3]["packages"]}
     expect(set(pkgs) == {"io.gizlet.smoke-one"} and pkgs["io.gizlet.smoke-one"]["bytes"] == total,
            f"info packages: {[(p['id'], p['bytes']) for p in pkgs.values()]}, {total} bytes expected")

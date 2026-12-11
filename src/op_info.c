@@ -66,11 +66,154 @@ static void add_packages(cJSON *list, const char *kind, const char *path)
 		cJSON_AddStringToObject(p, "kind", kind);
 		cJSON_AddStringToObject(p, "id", e[i].name);
 		cJSON_AddItemToObject(p, "manifest", manifest);
+		if (!strcmp(kind, "runtime")) {
+			cJSON *origin = fsx_read_json(e[i].ino, "origin.json", &present);
+
+			gc_clear_error();
+			if (cJSON_IsObject(origin))
+				cJSON_AddItemToObject(p, "origin", origin);
+			else
+				cJSON_Delete(origin);
+		}
 		/* What an uninstall frees: apps.rs disk_size, every file's bytes. */
 		cJSON_AddItemToObject(p, "bytes", gc_num((long long) tree_bytes(e[i].ino, 0)));
 		cJSON_AddItemToArray(list, p);
 	}
 	fsx_free_list(e, n);
+}
+
+static int cmp_cstr(const void *a, const void *b)
+{
+	return strcmp(*(const char *const *) a, *(const char *const *) b);
+}
+
+struct rt_ref {
+	cJSON *pkg;
+	const char *id;
+	const char *repo;
+	const cJSON *manifest;
+};
+
+static void rt_enqueue(const struct rt_ref *rts, size_t nrt, unsigned char *seen,
+		       size_t *queue, size_t *qlen, const char *spec)
+{
+	size_t i;
+
+	if (!spec || !*spec)
+		return;
+	for (i = 0; i < nrt; i++) {
+		if (seen[i])
+			continue;
+		if (!strcmp(rts[i].id, spec) ||
+		    (rts[i].repo && rust_eq_ignore_ascii_case(rts[i].repo, spec))) {
+			seen[i] = 1;
+			queue[(*qlen)++] = i;
+		}
+	}
+}
+
+static void rt_enqueue_manifest(const struct rt_ref *rts, size_t nrt, unsigned char *seen,
+				size_t *queue, size_t *qlen, const cJSON *manifest)
+{
+	const cJSON *runner, *list, *item;
+
+	if (!cJSON_IsObject(manifest))
+		return;
+	runner = cJSON_GetObjectItemCaseSensitive(manifest, "runner");
+	rt_enqueue(rts, nrt, seen, queue, qlen, cJSON_GetStringValue(runner));
+	list = cJSON_GetObjectItemCaseSensitive(manifest, "runtimes");
+	if (cJSON_IsArray(list)) {
+		cJSON_ArrayForEach(item, list)
+			rt_enqueue(rts, nrt, seen, queue, qlen, cJSON_GetStringValue(item));
+	}
+}
+
+static void annotate_runtime_dependents(cJSON *packages)
+{
+	size_t n = (size_t) cJSON_GetArraySize(packages), nrt = 0, i;
+	struct rt_ref *rts;
+	unsigned char *seen;
+	size_t *queue, j;
+	cJSON **dep_lists;
+
+	for (i = 0; i < n; i++) {
+		cJSON *p = cJSON_GetArrayItem(packages, (int) i);
+		const char *k = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "kind"));
+
+		if (k && !strcmp(k, "runtime"))
+			nrt++;
+	}
+	if (!nrt)
+		return;
+	rts = gc_xmalloc(nrt * sizeof(*rts));
+	dep_lists = gc_xmalloc(nrt * sizeof(*dep_lists));
+	for (i = 0, j = 0; i < n; i++) {
+		cJSON *p = cJSON_GetArrayItem(packages, (int) i);
+		const char *k = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "kind"));
+		cJSON *origin;
+
+		if (!k || strcmp(k, "runtime"))
+			continue;
+		origin = cJSON_GetObjectItemCaseSensitive(p, "origin");
+		rts[j].pkg = p;
+		rts[j].id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "id"));
+		rts[j].repo = cJSON_IsObject(origin) ?
+			      cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(origin, "repo")) : NULL;
+		rts[j].manifest = cJSON_GetObjectItemCaseSensitive(p, "manifest");
+		dep_lists[j] = cJSON_CreateArray();
+		j++;
+	}
+	seen = gc_xmalloc(nrt);
+	queue = gc_xmalloc(nrt * sizeof(*queue));
+	/* Gather consumers for every runtime in one scan; sort below. */
+	{
+		size_t *counts = calloc(nrt, sizeof(*counts));
+		const char ***rows = gc_xmalloc(nrt * sizeof(*rows));
+
+		if (!counts) {
+			fputs("gizlet-card: out of memory\n", stderr);
+			exit(1);
+		}
+		for (j = 0; j < nrt; j++)
+			rows[j] = gc_xmalloc((n ? n : 1) * sizeof(*rows[j]));
+		for (i = 0; i < n; i++) {
+			cJSON *p = cJSON_GetArrayItem(packages, (int) i);
+			const char *k = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "kind"));
+			const char *cid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(p, "id"));
+			size_t head = 0, qlen = 0;
+
+			if (!k || !strcmp(k, "runtime") || !cid)
+				continue;
+			memset(seen, 0, nrt);
+			rt_enqueue_manifest(rts, nrt, seen, queue, &qlen,
+					    cJSON_GetObjectItemCaseSensitive(p, "manifest"));
+			while (head < qlen) {
+				size_t idx = queue[head++];
+
+				rt_enqueue_manifest(rts, nrt, seen, queue, &qlen, rts[idx].manifest);
+			}
+			for (j = 0; j < nrt; j++)
+				if (seen[j])
+					rows[j][counts[j]++] = cid;
+		}
+		for (j = 0; j < nrt; j++) {
+			size_t k;
+
+			if (counts[j] > 1)
+				qsort(rows[j], counts[j], sizeof(*rows[j]), cmp_cstr);
+			for (k = 0; k < counts[j]; k++)
+				if (k == 0 || strcmp(rows[j][k], rows[j][k - 1]))
+					cJSON_AddItemToArray(dep_lists[j], cJSON_CreateString(rows[j][k]));
+			cJSON_AddItemToObject(rts[j].pkg, "dependents", dep_lists[j]);
+			free(rows[j]);
+		}
+		free(rows);
+		free(counts);
+	}
+	free(queue);
+	free(seen);
+	free(dep_lists);
+	free(rts);
 }
 
 static unsigned long long tree_bytes(ext2_ino_t dir, int depth)
@@ -382,6 +525,8 @@ int op_info(const cJSON *args, cJSON **result)
 	packages = cJSON_AddArrayToObject(r, "packages");
 	add_packages(packages, "app", "device/packages/apps");
 	add_packages(packages, "service", "device/packages/services");
+	add_packages(packages, "runtime", "device/packages/runtimes");
+	annotate_runtime_dependents(packages);
 	origins = read_json_at("device/store", "origins.json");
 	if (!cJSON_IsObject(origins)) {
 		cJSON_Delete(origins);

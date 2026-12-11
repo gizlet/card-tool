@@ -37,12 +37,12 @@ jobs:
           sudo chown "$(id -u):$(id -g)" /mnt/gizlet-card-tests
           GC_WORK=/mnt/gizlet-card-tests scripts/test.sh
       # The reference for install and uninstall: the CLI of the handheld's
-      # own installer, gizlet/os v0.6.4's launcher, built as on a desktop.
-      - name: Check out gizlet/os v0.6.4
+      # own installer, gizlet/os v0.7.2's launcher, built as on a desktop.
+      - name: Check out gizlet/os v0.7.2
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gizlet/os
-          ref: v0.6.4
+          ref: v0.7.2
           path: gizlet-os
           persist-credentials: false
       - name: Cache the reference build
@@ -53,7 +53,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             gizlet-os/launcher/target
-          key: gizlet-os-v0.6.4-cli-${{ runner.os }}-${{ hashFiles('gizlet-os/launcher/Cargo.lock') }}
+          key: gizlet-os-v0.7.2-cli-${{ runner.os }}-${{ hashFiles('gizlet-os/launcher/Cargo.lock') }}
       - name: Build the reference (gizlet-cli)
         run: |
           sudo apt-get install -y --no-install-recommends libx11-dev libxrandr-dev \

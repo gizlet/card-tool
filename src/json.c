@@ -712,6 +712,14 @@ struct jv *json_new_null(void)
 	return new_value(JV_NULL);
 }
 
+struct jv *json_new_bool(int b)
+{
+	struct jv *v = new_value(JV_BOOL);
+
+	v->boolean = !!b;
+	return v;
+}
+
 struct jv *json_new_u64(unsigned long long u)
 {
 	struct jv *v = new_value(JV_NUM);
