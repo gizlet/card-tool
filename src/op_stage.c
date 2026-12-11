@@ -428,7 +428,7 @@ static int write_dir(struct stage *s, struct entry *e, ext2_ino_t inbox,
 				return -1;
 			continue;
 		}
-		if (fsx_write_from_host(parent, name, 0600, it->src, it->size, 0,
+		if (fsx_write_from_host(parent, name, 0600, 0, 0, it->src, it->size, 0,
 					sha, &s->done, s->total, e->name))
 			return -1;
 		if (memcmp(sha, it->sha, 32))
@@ -748,7 +748,7 @@ static int run(const cJSON *args, struct stage *s, cJSON **result)
 		if (!rc && e->is_dir) {
 			rc = write_dir(s, e, inbox, part);
 		} else if (!rc) {
-			rc = fsx_write_from_host(inbox, part, 0600, e->src, e->size, 0,
+			rc = fsx_write_from_host(inbox, part, 0600, 0, 0, e->src, e->size, 0,
 						 sha, &s->done, s->total, e->name);
 			if (!rc && memcmp(sha, e->sha, 32))
 				rc = gc_fail("checksum", "%s changed while it was copied", e->src);

@@ -163,6 +163,14 @@ static void set_times_now(struct ext2_inode_large *inode, long long mtime)
 		inode->i_mtime_extra = mtime ? epoch_bits(mtime) : extra_ns(s, ns);
 }
 
+static void set_owner(struct ext2_inode_large *inode, unsigned uid, unsigned gid)
+{
+	inode->i_uid = (__u16) uid;
+	inode->i_gid = (__u16) gid;
+	ext2fs_set_i_uid_high(*inode, (__u16) (uid >> 16));
+	ext2fs_set_i_gid_high(*inode, (__u16) (gid >> 16));
+}
+
 /* The modification time as the kernel reports it: seconds and nanoseconds. */
 void fsx_inode_mtime_ns(const struct ext2_inode_large *inode, long long *sec, long *nsec)
 {
@@ -527,15 +535,8 @@ cJSON *fsx_read_json(ext2_ino_t dir, const char *name, int *present)
  * ext2fs_mkdir2 writes the inode with the extent flag before its extent
  * header and before the entry exists, either of which e2fsck -p refuses.
  */
-int fsx_mkdir(ext2_ino_t parent, const char *name, int mode, long long mtime,
-	      ext2_ino_t *ret)
-{
-	return fsx_mkdir_at(parent, name, mode, mtime, ret, 0);
-}
-
-/* fsx_mkdir, its entry in the parent's block `prefer` when it has room. */
-int fsx_mkdir_at(ext2_ino_t parent, const char *name, int mode, long long mtime,
-		 ext2_ino_t *ret, blk64_t prefer)
+static int mkdir_owned(ext2_ino_t parent, const char *name, int mode, unsigned uid,
+		       unsigned gid, long long mtime, ext2_ino_t *ret, blk64_t prefer)
 {
 	struct ext2_inode_large inode, slot, pinode;
 	long long now = 0;
@@ -566,6 +567,7 @@ int fsx_mkdir_at(ext2_ino_t parent, const char *name, int mode, long long mtime,
 		return gc_fail_ext2(err, "reading inode %u", ino);
 	}
 	inode.i_mode = LINUX_S_IFDIR | (mode & 07777);
+	set_owner(&inode, uid, gid);
 	inode.i_generation = slot.i_generation;
 	inode.i_size = FS->blocksize;
 	ext2fs_iblk_set(FS, (struct ext2_inode *) &inode, 1);
@@ -621,6 +623,25 @@ undo:
 	return -1;
 }
 
+int fsx_mkdir(ext2_ino_t parent, const char *name, int mode, long long mtime,
+	      ext2_ino_t *ret)
+{
+	return mkdir_owned(parent, name, mode, 0, 0, mtime, ret, 0);
+}
+
+int fsx_mkdir_owned(ext2_ino_t parent, const char *name, int mode, unsigned uid,
+		    unsigned gid, long long mtime, ext2_ino_t *ret)
+{
+	return mkdir_owned(parent, name, mode, uid, gid, mtime, ret, 0);
+}
+
+/* fsx_mkdir, its entry in the parent's block `prefer` when it has room. */
+int fsx_mkdir_at(ext2_ino_t parent, const char *name, int mode, long long mtime,
+		 ext2_ino_t *ret, blk64_t prefer)
+{
+	return mkdir_owned(parent, name, mode, 0, 0, mtime, ret, prefer);
+}
+
 unsigned long long fsx_blocks_for(unsigned long long bytes)
 {
 	unsigned bs = FS->blocksize;
@@ -639,6 +660,7 @@ struct create_args {
 	ext2_ino_t parent;
 	const char *name;
 	int mode;
+	unsigned uid, gid;
 	unsigned long long size;
 	long long mtime;
 	source_fn read;
@@ -670,6 +692,7 @@ static int create_file(struct create_args *a)
 		return gc_fail_ext2(err, "allocating an inode for %s", a->name);
 	memset(&inode, 0, sizeof(inode));
 	inode.i_mode = LINUX_S_IFREG | (a->mode & 07777);
+	set_owner(&inode, a->uid, a->gid);
 	inode.i_links_count = 1;
 	inode.i_extra_isize = sizeof(struct ext2_inode_large) - EXT2_GOOD_OLD_INODE_SIZE;
 	set_times_now(&inode, a->mtime);
@@ -800,6 +823,7 @@ static long long host_source(void *priv, void *buf, size_t len)
 }
 
 int fsx_write_from_host(ext2_ino_t parent, const char *name, int mode,
+			unsigned uid, unsigned gid,
 			const char *src, unsigned long long size,
 			long long mtime, unsigned char sha[32],
 			uint64_t *done, uint64_t total, const char *label)
@@ -814,6 +838,8 @@ int fsx_write_from_host(ext2_ino_t parent, const char *name, int mode,
 	a.parent = parent;
 	a.name = name;
 	a.mode = mode;
+	a.uid = uid;
+	a.gid = gid;
 	a.size = size;
 	a.mtime = mtime;
 	a.read = host_source;

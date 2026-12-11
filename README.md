@@ -337,10 +337,15 @@ Then, with the valid flag cleared:
    `profiles/<p>/launcher/`, `<p>` being `boot_profile` (see `info`), or
    in `device/` when the card has no profile.
 
-Folders are created 0700, files 0755 when the zip's mode has an execute
-bit (the manifest's entry always) and 0644 otherwise, and `origins.json`,
-`pending.json` and `inbox-stars` 0600, all root's: what the launcher's
-installer leaves under the handheld's `umask 077`. JSON is written as
+The package's folders are created 0755, files 0755 when the zip's mode
+has an execute bit (the manifest's entry always) and 0644 otherwise,
+`device/packages/` and `device/packages/apps/`, when the card has none
+yet, 0711, `device/store/` and `profiles/<p>/launcher/` 0700, and
+`origins.json`, `pending.json` and `inbox-stars` 0600, all root's: what
+the installer of a Gizlet OS where apps no longer run as root leaves
+(older ones leave package folders 0700, which a newer one changes at
+boot). No user ID is allocated and no save folder made; the handheld does
+both at its next boot. JSON is written as
 serde_json writes it (`origins.json` pretty-printed, sorted by ID, each
 origin's fields in order then unknown ones sorted; `pending.json`
 compact), and the files above are replaced as the launcher's
@@ -426,8 +431,11 @@ Copies a host file or directory tree into that folder:
 - each file is written as `.<name>.gizlet-part` beside its final name and
   then renamed; before its first write in a process `put` deletes the part
   files an interrupted copy left anywhere in that home folder;
-- new entries are owned by root:root, files 0644, directories 0755,
-  modification times as on the computer.
+- new entries are owned by the home user and group, 1000:1000, folders
+  2770 (setgid) and files 0660, as a Gizlet OS where apps no longer run as
+  root keeps every profile's home folder (a handheld that still runs apps
+  as root reads and writes them as before); modification times as on the
+  computer.
 
 Result:
 `{"files":N,"bytes":N,"skipped":[{"path":"Music/link.mp3","reason":"link"|"special"|"too_long"|"system"}]}`,
@@ -550,8 +558,11 @@ gizlet-card on the image, and with the reference's `gizlet inbox apply`
 its files (`debugfs rdump`, with the manifests' nanosecond mtimes put
 back), then requires the same tree: paths, contents, modes and, run as
 root, owners (lock files, `*.tmp`, `device/info.json` and the inbox's own
-files aside). Cases: installs, updates and uninstalls with and without an
-origin and with stars; the origin rules; `origins.json` with unknown
+files aside). v0.5.1 makes every folder 0700, so the reference's
+package folders are compared as 0755 and `device/packages/` and its
+`apps/` as 0711, the modes above. Cases: installs, updates and
+uninstalls with and without an origin and with stars; the origin rules;
+`origins.json` with unknown
 fields, floats at serde_json's edges and an unparseable file; recovery of
 a card cut mid-install (`.old-<id>`, `pending.json` in its sequence form,
 stray staging folders); packages with every mode, folder and compression
@@ -561,10 +572,11 @@ folder; a package installed from `device/inbox/`; two Store packages. The
 crash tests cut an update and an uninstall before each of their writes.
 
 Covered: every operation one-shot and in `serve`, the protocol's edge
-cases, the released image (open, check, stage, put, get, rm, close; only
-`device/inbox/` and the home folder change, partitions 1 and 2 stay
-byte-identical), journal replay (debugfs-made transactions with a revoke,
-and a kernel-mounted image on Linux) matched against e2fsck's replay,
+cases, the released image (grown to a larger disk, then open, check,
+stage, put, get, rm, close; only `device/inbox/` and the home folder
+change, partitions 1 and 2 stay byte-identical), journal replay
+(debugfs-made transactions with a revoke, and a kernel-mounted image on
+Linux) matched against e2fsck's replay,
 interrupted writes (valid flag cleared, process killed mid-copy, a session
 cut before each write), errors in the superblock and corrupt bitmaps, no
 space, path escapes and symbolic links, large files, deep and wide trees,

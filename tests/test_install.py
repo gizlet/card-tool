@@ -10,7 +10,11 @@ rdump) gets the same changes from `gizlet inbox apply`, run under umask 077
 as on the handheld; then the two trees must be the same (paths, contents,
 modes, owners), lock files, cut-short *.tmp files, device/info.json and
 the inbox's own files aside. Run as root (as CI does) the owners are
-compared too. Without GIZLET_REF only the cases that need no reference run.
+compared too. v0.5.1 still makes every folder 0700; the installer of a
+Gizlet OS where apps do not run as root makes package folders 0755 and
+device/packages/ and its apps/ 0711, as gizlet-card does, so the
+reference's folders are compared with those modes (no_root_modes). Without
+GIZLET_REF only the cases that need no reference run.
 GC_STORE=1 also installs two packages downloaded from the Store.
 """
 
@@ -258,6 +262,26 @@ def host_tree(root, skip=()):
     return out
 
 
+# Folder modes of a Gizlet OS where apps do not run as root (src/gc.h).
+PACKAGES_MODE = 0o711
+PACKAGE_DIR_MODE = 0o755
+
+
+def no_root_modes(tree):
+    """The reference's tree with the folders it made under umask 077 given
+    the modes the no-root installer gives them: device/packages/ and its
+    apps/ 0711, package folders and theirs 0755."""
+    out = {}
+    for rel, v in tree.items():
+        if v[0] == "dir" and v[1] == oct(0o700):
+            if rel in ("device/packages", APPS):
+                v = (v[0], oct(PACKAGES_MODE)) + v[2:]
+            elif rel.startswith(APPS + "/"):
+                v = (v[0], oct(PACKAGE_DIR_MODE)) + v[2:]
+        out[rel] = v
+    return out
+
+
 def tree_diff(a, b):
     lines = []
     for k in sorted(set(a) | set(b)):
@@ -334,7 +358,7 @@ class Pair:
 
     def compare(self, skip=()):
         ours = host_tree(rdump(self.img, lib.path(self.name + "-card")), skip)
-        theirs = host_tree(self.ref, skip)
+        theirs = no_root_modes(host_tree(self.ref, skip))
         if ours != theirs:
             raise Failure(f"{self.name}: the trees differ:\n{tree_diff(ours, theirs)}")
         lib.fsck(self.img)
@@ -522,7 +546,7 @@ def test_package_variants():
     eq(oct(modes["tool"][0]), oct(0o100755), "an executable file")
     eq(oct(modes["dos.bin"][0]), oct(0o100644), "a DOS entry's mode is ignored")
     eq(oct(modes["assets/big.bin"][0]), oct(0o100644), "0600 becomes 0644")
-    eq(oct(modes["assets"][0]), oct(0o040700), "folders 0700")
+    eq(oct(modes["assets"][0]), oct(0o040000 | PACKAGE_DIR_MODE), "folders 0755")
     eq(modes["bin/run"][1:3], (0, 0), "root's")
     return f"{len(cases)} packages, {n} paths identical"
 
@@ -884,6 +908,40 @@ def test_info_bytes_and_stamp():
         stamps.add(line)
     eq(len(stamps), 3, "every install has its own stamp")
     lib.fsck(img)
+
+
+@test
+def test_folder_modes():
+    """A card with no device/packages/ yet: gizlet-card makes it and its
+    apps/ 0711 and the package's folders 0755, files 0755 or 0644, all
+    root's, and no save folder; with a reference, the same tree."""
+    img = base_image("fm.img", dirs=False)
+    app = "io.test.modes"
+    data = package(app)
+    p = write_pkg("fm.gzl", data)
+    if REF:
+        pair = Pair("fm", img)
+        pair.install(p, app)
+        pair.compare()
+    else:
+        lib.gc("install", {"app": app, "src": p, "size": len(data), "sha256": sha(data)}, dev=img)
+        lib.fsck(img)
+    tree = lib.ls_tree(img, "device")
+    dirs = {k: v for k, v in tree.items() if v[0] & 0o170000 == 0o040000}
+    files = {k: v for k, v in tree.items() if v[0] & 0o170000 == 0o100000}
+    for rel in ("packages", "packages/apps"):
+        eq(oct(dirs[rel][0]), oct(0o040000 | PACKAGES_MODE), rel)
+    pkg = [k for k in dirs if k.startswith(f"packages/apps/{app}")]
+    check(len(pkg) > 5, f"package folders: {pkg}")
+    for rel in pkg:
+        eq(oct(dirs[rel][0]), oct(0o040000 | PACKAGE_DIR_MODE), rel)
+    for rel, v in files.items():
+        if rel.startswith(f"packages/apps/{app}/"):
+            check(v[0] in (0o100755, 0o100644), f"{rel}: {oct(v[0])}")
+    eq(oct(dirs["store"][0]), oct(0o040700), "device/store stays 0700")
+    check(all(v[1:3] == (0, 0) for v in tree.values()), "all root's")
+    eq(lib.ls_tree(img, f"profiles/{PROFILE}/apps"), {}, "no save folder")
+    return f"{len(pkg)} package folders"
 
 
 # ---- crash ----

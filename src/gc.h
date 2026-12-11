@@ -16,8 +16,23 @@
 #include "ext2fs/ext2fs.h"
 #include "cJSON.h"
 
-#define GC_VERSION "0.2.0"
+#define GC_VERSION "0.3.0"
 #define GC_DATA_UUID "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
+
+/*
+ * Owners and modes of what gizlet-card writes, as gizlet/os writes them
+ * where apps and services no longer run as root. Numbers, not names: the
+ * card's base may have no passwd entry for the home user. A handheld that
+ * still runs apps as root reads and writes all of it as before.
+ */
+#define GC_PACKAGES_MODE 0711		/* device/packages/, its apps/ */
+#define GC_PACKAGE_DIR_MODE 0755	/* packages/apps/<id>/, its folders */
+#define GC_PACKAGE_EXEC_MODE 0755	/* the entry, executable files */
+#define GC_PACKAGE_FILE_MODE 0644	/* other package files */
+#define GC_HOME_UID 1000		/* profiles/<id>/home/: the home user */
+#define GC_HOME_GID 1000		/* and group own what put writes, */
+#define GC_HOME_DIR_MODE 02770		/* folders setgid */
+#define GC_HOME_FILE_MODE 0660		/* and files */
 
 #if defined(__GNUC__)
 #define GC_PRINTF(a, b) __attribute__((format(printf, a, b)))
@@ -260,9 +275,13 @@ int fsx_read_small(ext2_ino_t ino, size_t max, char **data, size_t *len);
 cJSON *fsx_read_json(ext2_ino_t dir, const char *name, int *present);
 int fsx_mkdir(ext2_ino_t parent, const char *name, int mode, long long mtime,
 	      ext2_ino_t *ino);
-/* A new regular file filled from a host file, expected to be `size` bytes;
- * linked as `name` in `parent`. Hashes what it wrote. */
+/* fsx_mkdir, owned by uid:gid instead of root. */
+int fsx_mkdir_owned(ext2_ino_t parent, const char *name, int mode, unsigned uid,
+		    unsigned gid, long long mtime, ext2_ino_t *ino);
+/* A new regular file filled from a host file, expected to be `size` bytes,
+ * owned by uid:gid; linked as `name` in `parent`. Hashes what it wrote. */
 int fsx_write_from_host(ext2_ino_t parent, const char *name, int mode,
+			unsigned uid, unsigned gid,
 			const char *src, unsigned long long size,
 			long long mtime, unsigned char sha[32],
 			uint64_t *done, uint64_t total, const char *label);

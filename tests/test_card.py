@@ -12,7 +12,8 @@ import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from lib import (BIN, GiB, HOME, IMAGE, MiB, P3_START, PROFILE, UUID, Failure,
+from lib import (BIN, GiB, HOME, HOME_DIR_MODE, HOME_FILE_MODE, HOME_GID, HOME_UID,
+                 IMAGE, MiB, P3_START, PROFILE, UUID, Failure,
                  Serve, cat, check, debugfs, dumpe2fs_h, eq, fresh_dir, fsck,
                  fsck_preen, gc, ls_tree, main, make_disk, mbr, mkfs, patch_sb,
                  path, read_sb, run, sb_state, sha256_file, test, tool,
@@ -533,8 +534,9 @@ def test_put_ls_get_rm():
                              "Music/.hidden", "Music/Café.txt"]))
     check("Music/" + nfd("Café.txt") not in tree or nfd("Café.txt") == "Café.txt", "NFC")
     for name, (mode, uid, gid, size) in tree.items():
-        want = 0o40755 if mode & 0o40000 else 0o100644
-        eq((mode, uid, gid), (want, 0, 0), f"owner and mode of {name}")
+        want = HOME_DIR_MODE if mode & 0o40000 else HOME_FILE_MODE
+        eq((oct(mode), uid, gid), (oct(want), HOME_UID, HOME_GID),
+           f"owner and mode of {name}")
     eq(cat(img, f"/{HOME}/Music/晴天.mp3"), layout["Music/晴天.mp3"])
     eq(tree_snapshot(img, "device"), outside, "device/ unchanged")
 
@@ -553,6 +555,16 @@ def test_put_ls_get_rm():
     eq(names, ["Music", "Music (2)"])
     names = [e["name"] for e in gc("ls", {"path": HOME + "/Music"}, dev=img)["entries"]]
     check({"晴天 (2).mp3", "晴天 (3).mp3"} <= set(names), names)
+    fsck(img)
+    # Into a folder root made: the new file is the home user's, the folder
+    # stays as it was.
+    debugfs(img, [f"mkdir /{HOME}/rooted"], write=True)
+    gc("put", {"src": os.path.join(music, "sub", "b.txt"), "path": HOME + "/rooted"}, dev=img)
+    tree = ls_tree(img, HOME)
+    eq((oct(tree["rooted"][0]),) + tree["rooted"][1:3], (oct(0o40755), 0, 0), "rooted folder")
+    eq((oct(tree["rooted/b.txt"][0]),) + tree["rooted/b.txt"][1:3],
+       (oct(HOME_FILE_MODE), HOME_UID, HOME_GID), "rooted/b.txt")
+    gc("rm", {"path": HOME + "/rooted"}, dev=img)
     fsck(img)
 
     # Out again.
@@ -1228,6 +1240,12 @@ def test_real_image():
     eq(gc("check", dev=disk, offset=off), {"ok": True, "problems": []})
     info = gc("info", dev=disk, offset=off)
     eq(info["packages"], [])
+    # The released data partition (128 MiB in v0.6.4) is nearly all
+    # runtime: grown to the card first, as after writing the image.
+    with open(disk, "r+b") as f:
+        f.truncate(os.path.getsize(IMAGE) + 256 * MiB)
+    eq(gc("grow", dev=disk)["grown"], True)
+    check(gc("info", dev=disk, offset=off)["free_bytes"] > 128 * MiB, "room after grow")
     ini = path("profile.ini")
     with open(ini, "w") as f:
         f.write("name = Xiao Ming\ncreated = 1700000000\n")
@@ -1255,9 +1273,12 @@ def test_real_image():
     eq({k: v for k, v in after.items() if not k.startswith("inbox")}, runtime,
        "only device/inbox changed")
     eq(gc("info", dev=disk, offset=off)["plan"], plan_for(files, dirs))
-    # The boot and system partitions are untouched.
+    # The boot and system partitions are untouched; of the MBR, only
+    # partition 3's entry changed (grow).
     with open(IMAGE, "rb") as a, open(disk, "rb") as b:
-        eq(a.read(off) == b.read(off), True, "partitions 1 and 2 unchanged")
+        x, y = a.read(off), b.read(off)
+    eq(x[:446 + 32] == y[:446 + 32] and x[446 + 48:] == y[446 + 48:], True,
+       "partitions 1 and 2 unchanged")
     os.remove(disk)
 
 
