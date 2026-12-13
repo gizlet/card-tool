@@ -16,7 +16,7 @@
 #include "ext2fs/ext2fs.h"
 #include "cJSON.h"
 
-#define GC_VERSION "0.4.0"
+#define GC_VERSION "0.4.1"
 #define GC_DATA_UUID "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
 
 /*
@@ -48,6 +48,8 @@ struct gc_error {
 	char message[1024];
 	int has_space;			/* no_space with needed/free */
 	long long needed, free;
+	int has_offset;			/* verify with byte offset on the card */
+	long long offset;
 };
 extern struct gc_error gc_err;
 
@@ -56,6 +58,7 @@ int gc_fail(const char *code, const char *fmt, ...) GC_PRINTF(2, 3);
 int gc_fail_ext2(errcode_t err, const char *fmt, ...) GC_PRINTF(2, 3);
 const char *gc_ext2_code(errcode_t err);
 int gc_fail_space(long long needed, long long free_bytes);
+int gc_fail_verify(long long offset, const char *fmt, ...) GC_PRINTF(2, 3);
 
 /* One JSON line on stdout. */
 void gc_emit(cJSON *line);

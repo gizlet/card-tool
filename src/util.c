@@ -57,6 +57,20 @@ int gc_fail_space(long long needed, long long free_bytes)
 	return -1;
 }
 
+int gc_fail_verify(long long offset, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (gc_err.code)
+		return -1;
+	va_start(ap, fmt);
+	set_error("verify", fmt, ap);
+	va_end(ap);
+	gc_err.has_offset = 1;
+	gc_err.offset = offset;
+	return -1;
+}
+
 const char *gc_ext2_code(errcode_t err)
 {
 	switch (err) {

@@ -1273,6 +1273,50 @@ def test_grow():
 
 
 @test
+def test_grow_verify_failure():
+    if not IMAGE:
+        cached = path("cache-image128.img")
+        if not os.path.exists(cached):
+            mkfs(cached, 128 * MiB)
+    # Fake-capacity card: writes past 16 GiB silently vanish. Group 125's backup
+    # superblock sits at ~15.95 GiB (kept); group 127's backup descriptor block
+    # sits at ~16.20 GiB (dropped, first failing block in ascending order).
+    disk = grow_disk("grow-fake16g.img", 20 * GiB)
+    g127 = P3_START * 512 + 127 * 32768 * 4096
+    with open(disk, "r+b") as f:
+        f.seek(g127)
+        f.write(b"\x5a" * 4096)
+    env = dict(os.environ, GIZLET_CARD_TEST_DROP_WRITES_FROM=str(16 * GiB))
+    e = gc("grow", dev=disk, ok="verify", env=env)
+    eq(e["offset"], g127, f"verify offset: {e}")
+    os.remove(disk)
+    # Dropping the MBR write itself reports offset 0.
+    disk = grow_disk("grow-badmbr.img", 2 * GiB)
+    env = dict(os.environ, GIZLET_CARD_TEST_DROP_WRITES_FROM="0")
+    e = gc("grow", dev=disk, ok="verify", env=env)
+    eq(e["offset"], 0, f"mbr verify offset: {e}")
+    os.remove(disk)
+    return "16 GiB cutoff + MBR"
+
+
+@test
+def test_ext2_error_messages():
+    img = base_fs("bad-gdesc.img")
+    # Corrupt group 0's block bitmap block number in the group descriptor block
+    # (block 1 = offset 4096) so ext2fs_check_desc returns EXT2_ET_GDESC_BAD_BLOCK_MAP.
+    with open(img, "r+b") as f:
+        f.seek(4096)
+        f.write(struct.pack("<I", 0x1FFFFFFF))
+    r = gc("check", dev=img)
+    eq(r["ok"], False)
+    joined = "; ".join(r["problems"])
+    check("Unknown code ext2" not in joined, f"uninitialized com_err table: {joined}")
+    check("Corrupt group descriptor: bad block for block bitmap" in joined,
+          f"expected human-readable ext2 error: {joined}")
+    return r["problems"][0]
+
+
+@test
 def test_real_image():
     if not IMAGE:
         return "skipped (no GC_IMAGE)"

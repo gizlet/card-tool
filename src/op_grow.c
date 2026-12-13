@@ -132,6 +132,17 @@ static void add(struct glist *l, long long card_block, const unsigned char *from
 	l->n++;
 }
 
+static int cmp_gblock(const void *a, const void *b)
+{
+	const struct gblock *x = a, *y = b;
+
+	if (x->offset < y->offset)
+		return -1;
+	if (x->offset > y->offset)
+		return 1;
+	return 0;
+}
+
 /*
  * Ext4Grow.Blocks: the blocks that grow the filesystem whose first 8 KiB
  * are `head` to fill `sectors` sectors from `start_sector`; none when the
@@ -381,6 +392,29 @@ int op_grow(const cJSON *args, cJSON **result)
 		}
 		if (!err)
 			err = disk_sync();
+		if (!err) {
+			unsigned char check_mbr[512], check_blk[4096];
+
+			err = disk_read(0, check_mbr, sizeof(check_mbr));
+			if (!err && memcmp(check_mbr, mbr, sizeof(check_mbr)) != 0) {
+				free(list.b);
+				return gc_fail_verify(0,
+					"the card did not keep what was written at byte 0; it may be failing or have fake capacity");
+			}
+			if (!err && list.n > 1)
+				qsort(list.b, list.n, sizeof(*list.b), cmp_gblock);
+			for (i = 0; !err && (size_t) i < list.n; i++) {
+				err = disk_read(list.b[i].offset, check_blk, sizeof(check_blk));
+				if (!err && memcmp(check_blk, list.b[i].data, sizeof(check_blk)) != 0) {
+					long long bad = list.b[i].offset;
+
+					free(list.b);
+					return gc_fail_verify(bad,
+						"the card did not keep what was written at byte %lld; it may be failing or have fake capacity",
+						bad);
+				}
+			}
+		}
 		free(list.b);
 		if (err)
 			return gc_fail_ext2(err, "growing the data partition");
