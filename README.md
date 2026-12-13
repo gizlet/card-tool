@@ -574,7 +574,7 @@ are compared through `debugfs` listings and SHA-256.
 
 | Variable | |
 | --- | --- |
-| `GC_IMAGE` | the released R36 card image, decompressed; `download` fetches the latest stable one (`https://gizlet.io/api/v1/os/releases/latest` → manifest → `boards/gameconsole/r36/gizlet-os-r36.img.gz`, checked against the manifest's SHA-256) |
+| `GC_IMAGE` | the released RK3326/R36 card image, decompressed; `download` fetches the latest stable one (`https://gizlet.io/api/v1/os/releases/latest` → manifest → `rockchip/rk3326` image, checked against the manifest's SHA-256) |
 | `E2FS_SBIN` | directory of the e2fsprogs tools |
 | `GC_WORK` | scratch directory (emptied; needs about 10 GB for the large-file test) |
 | `GC_TEST_LARGE_MB` | size of the large file (default 4200, past 4 GiB) |

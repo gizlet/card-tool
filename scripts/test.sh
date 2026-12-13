@@ -61,10 +61,13 @@ if [ "$image" = download ]; then
     manifest_url=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_url"])' "$dl/latest.json")
     curl -fsSL "$manifest_url" -o "$dl/manifest.json"
     eval "$(python3 -I -c '
-import json, sys
+import json, shlex, sys
 m = json.load(open(sys.argv[1]))
-i = m["boards"]["gameconsole"]["r36"]["image"]
-print("tag=%s path=%s sha=%s" % (m["tag"], i["path"], i["sha256"]))
+b = m["boards"]
+i = (b.get("rockchip", {}).get("rk3326")
+     or b.get("gameconsole", {}).get("r36")
+     or next(iter(next(iter(b.values())).values())))["image"]
+print("tag=%s path=%s sha=%s" % (shlex.quote(m["tag"]), shlex.quote(i["path"]), shlex.quote(i["sha256"])))
 ' "$dl/manifest.json")"
     gz=$dl/$tag.img.gz
     if [ ! -f "$gz" ]; then
