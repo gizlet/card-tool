@@ -264,12 +264,12 @@ def dumpe2fs_h(img, offset=0):
 
 # ---- gizlet-card ----
 
-def gc(op, args=None, dev=None, offset=None, extra=(), ok=True):
+def gc(op, args=None, dev=None, offset=None, extra=(), ok=True, env=None):
     cmd = [BIN] + (["--device", dev] if dev else []) + \
         (["--offset", str(offset)] if offset is not None else []) + list(extra) + [op]
     if args is not None:
         cmd.append(json.dumps(args))
-    p = run(cmd, check_rc=False)
+    p = run(cmd, check_rc=False, env=env)
     out = p.stdout.decode()
     lines = out.splitlines()
     eq(len(lines), 1, f"one line from {op}: {out!r} {p.stderr!r}")

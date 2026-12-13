@@ -374,6 +374,9 @@ int disk_open(void)
 			d.size = lseek(d.fd, 0, SEEK_END);
 		if (d.align < 512 || (d.align & (d.align - 1)))
 			d.align = 512;
+#ifdef F_NOCACHE
+		(void) fcntl(d.fd, F_NOCACHE, 1);
+#endif
 	} else {
 		return gc_fail("invalid", "not a file or a disk");
 	}
@@ -452,6 +455,25 @@ static void test_crash_point(void)
 		left--;
 }
 
+/*
+ * Test hook: with GIZLET_CARD_TEST_DROP_WRITES_FROM=N in the environment
+ * (on image files only, never raw devices) writes reaching past byte N
+ * succeed without touching the file, simulating a fake-capacity card.
+ */
+static int test_drop_write(long long pos, size_t len)
+{
+	static long long from = -2;
+
+	if (d.align > 1)
+		return 0;
+	if (from == -2) {
+		const char *e = getenv("GIZLET_CARD_TEST_DROP_WRITES_FROM");
+
+		from = e && *e ? atoll(e) : -1;
+	}
+	return from >= 0 && pos + (long long) len > from;
+}
+
 errcode_t disk_read(long long pos, void *buf, size_t len)
 {
 	unsigned char *out = buf;
@@ -492,6 +514,10 @@ errcode_t disk_write(long long pos, const void *buf, size_t len)
 		return EXT2_ET_BAD_BLOCK_NUM;
 	test_crash_point();
 	if (d.align <= 1) {
+		if (test_drop_write(pos, len)) {
+			d.bytes_written += len;
+			return 0;
+		}
 		err = raw_io(1, pos, (void *) buf, len);
 		if (!err)
 			d.bytes_written += len;

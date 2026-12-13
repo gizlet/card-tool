@@ -85,6 +85,8 @@ static cJSON *response(const cJSON *id, int rc, cJSON *result)
 			cJSON_AddItemToObject(e, "needed", gc_num(gc_err.needed));
 			cJSON_AddItemToObject(e, "free", gc_num(gc_err.free));
 		}
+		if (gc_err.has_offset)
+			cJSON_AddItemToObject(e, "offset", gc_num(gc_err.offset));
 	}
 	return r;
 }
@@ -233,6 +235,7 @@ static int run(int argc, char **argv)
 	const char *command = NULL, *json = NULL;
 
 	gc_install_signal_handlers();
+	initialize_ext2_error_table();
 	for (i = 1; i < argc; i++) {
 		const char *a = argv[i];
 

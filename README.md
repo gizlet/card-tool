@@ -99,7 +99,7 @@ time. Every response and progress event is one JSON line on stdout:
 ### Errors
 
 `error` is `{"code": ..., "message": ...}`; `no_space` adds `needed` and
-`free` in bytes.
+`free` in bytes; `verify` adds `offset` in bytes.
 
 | Code | Meaning |
 | --- | --- |
@@ -115,6 +115,7 @@ time. Every response and progress event is one JSON line on stdout:
 | `tier` | `install`: a `full`-tier package for a `lite` card |
 | `origin` | not given since 0.3.1, which replaces an app whatever it came from; 0.3.0 and earlier gave it for an installed app from another repository, or from a file |
 | `invalid` | malformed arguments, not a Gizlet data filesystem, a filesystem larger than its partition, a `--handle` that is not an open file or disk; a package the handheld refuses (its zip or manifest), or one that holds another app |
+| `verify` | `grow`: a block written to the card read back differently after syncing (`offset` is the byte offset on the disk), indicating a failing or fake-capacity card |
 | `io` | a read or write failed |
 
 ### Paths
@@ -490,7 +491,9 @@ groups' descriptors, bitmaps and backup superblocks are written, no block
 moves (meta_bg); the partition table first, the primary superblock last. A
 filesystem not laid out like the image's (one 32768-block group,
 meta_bg, 4 KiB blocks) keeps its size and the handheld grows it at its first
-boot. Result: `{"grown":bool,"sectors":N,"blocks":N}` (partition 3's sectors
+boot. After syncing, `grow` reads back the MBR and every metadata block it
+wrote (in ascending offset order) and fails with `verify` (and `offset`) if
+any block does not match. Result: `{"grown":bool,"sectors":N,"blocks":N}` (partition 3's sectors
 and the filesystem's blocks afterwards). The tests compare the result with
 `resize2fs` on the same partition.
 
@@ -523,6 +526,9 @@ and the filesystem's blocks afterwards). The tests compare the result with
 - Raw devices get only whole-sector transfers through an aligned buffer.
 - `GIZLET_CARD_TEST_CRASH_AFTER=N` in the environment makes the process exit
   with status 99 instead of making its (N+1)th write (a test hook).
+- `GIZLET_CARD_TEST_DROP_WRITES_FROM=N` in the environment (on image files
+  only, never raw devices) silently drops writes reaching past byte `N`
+  (a test hook for fake-capacity cards).
 
 ## Building
 
