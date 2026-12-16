@@ -30,10 +30,12 @@ filesystem `GIZLETDATA` (UUID `cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f`, 4 KiB
 blocks, `meta_bg` without `resize_inode`, `metadata_csum`, journal).
 Partition 3 starts where MBR entry 3 says (LBA 688128 in today's images).
 `gizlet-card` writes only these places in it: `device/inbox/` (`stage`),
-`profiles/<id>/home/` (`put`, `rm`), and for `install` and `uninstall`
-`device/packages/apps/`, `device/store/origins.json` and `pending.json`,
-and the stars files (`profiles/<id>/launcher/inbox-stars`,
-`device/inbox-stars`); the rest it reads or leaves alone.
+`profiles/<id>/home/` (`put`, `rm`), for `install` and `uninstall`
+`device/packages/apps/`, `device/packages/runtimes/`, `device/store/origins.json`
+and `pending.json`, and the stars files (`profiles/<id>/launcher/inbox-stars`,
+`device/inbox-stars`), and for `asset_add` and `asset_remove` an already
+installed package under `device/packages/{apps,services}/<id>/` and
+`device/store/origins.json`; the rest it reads or leaves alone.
 
 ## Command line
 
@@ -82,11 +84,13 @@ time. Every response and progress event is one JSON line on stdout:
 
 - `id` is echoed as given (any JSON value); a request that is not a JSON
   object gets a response with `"id":null`. The operation's arguments are
-  the request's other members, so no operation takes an argument named
-  `id` (`install` and `uninstall` take the app's ID as `app`).
-- Progress events come only in `serve`, from `stage`, `install`, `get` and
-  `put`, at most four a second plus one at the end; `done` never exceeds
-  `total`.
+  the request's other members, so no operation requires an argument named
+  `id` (`install`, `uninstall`, `asset_add` and `asset_remove` take the
+  package ID as `app`; `asset_add` and `asset_remove` also accept a string
+  `id` when `app` is omitted, e.g. in one-shot mode).
+- Progress events come only in `serve`, from `stage`, `install`, `asset_add`,
+  `get` and `put`, at most four a second plus one at the end; `done` never
+  exceeds `total`.
 - `serve` ends after a successful `close`, or at the end of input, which
   closes the filesystem the same way (a failure is reported on stderr and
   the exit status is 1).
@@ -110,8 +114,9 @@ time. Every response and progress event is one JSON line on stdout:
 | `interrupted` | the card's last desktop write was cut short (writes refused), or the operation was stopped by a signal |
 | `fs_errors` | the filesystem has errors (writes refused), or the check after writing failed |
 | `unsupported` | an unknown operation or ext4 feature, an external journal, `grow` in `serve`, `--fd` on Windows, `--handle` elsewhere, a service for `install` or `uninstall`, a directory block too full to rename in one write |
-| `checksum` | a host file's size or SHA-256 differs from the request, changed while it was copied, or read back wrong from the card; a package file that does not inflate to its size or match `CHECKSUMS`; a Schema 4 asset's `size` or `sha256` differs from `manifest.json` |
+| `checksum` | a host file's size or SHA-256 differs from the request, changed while it was copied, or read back wrong from the card; a package file that does not inflate to its size or match `CHECKSUMS`; a Schema 4/5 asset's `size` or `sha256` differs from `manifest.json` |
 | `reuse_invalid` | `install`: a companion asset requested with `"reuse": true` (and no fallback `src`/`inbox`) cannot be reused from the card (app not installed, `manifest.json`/`origins.json` asset mismatch, missing/corrupt `.gizlet/assets/<name>.CHECKSUMS` or file, or link count at `EXT2_LINK_MAX`); nothing was written |
+| `asset_required` | `asset_remove`: the named asset slot is marked `required: true` in `manifest.json` and cannot be removed; nothing was written |
 | `target` | `install`: the package is built for a target the card's handheld does not run, or is a dynamically linked musl program |
 | `tier` | `install`: a `full`-tier package for a `lite` card |
 | `origin` | not given since 0.3.1, which replaces an app whatever it came from; 0.3.0 and earlier gave it for an installed app from another repository, or from a file |
@@ -163,7 +168,7 @@ reserve (2% of the blocks, at most 4096).
 
 ```json
 {"free_bytes":N,
- "packages":[{"kind":"app","id":"io.gizlet.hello","manifest":{...},"bytes":N},
+ "packages":[{"kind":"app","id":"io.gizlet.hello","manifest":{...},"installed_assets":["common"],"bytes":N},
              {"kind":"runtime","id":"io.gizlet.rt","manifest":{...},"bytes":N,"origin":{...},"dependents":["io.gizlet.hello"]}],
  "origins":{...},
  "info":{...} | null,
@@ -179,8 +184,13 @@ reserve (2% of the blocks, at most 4096).
 - `packages`: every `device/packages/apps/<id>/`,
   `device/packages/services/<id>/`, and `device/packages/runtimes/<id>/`
   directory whose `manifest.json` parses as a JSON object, in name order,
-  apps then services then runtimes; `manifest` is that file as is;
+  apps then services then runtimes; `manifest` is that file as is (including
+  Schema 5 `assets[]` slot declarations);
   `bytes` the size of every file in the folder (what uninstalling frees).
+  An app or service whose `manifest.json` declares `assets` (Schema 4 or 5)
+  or that holds `.gizlet/assets/<name>.CHECKSUMS` files also carries
+  `installed_assets`, the sorted names of hosted `.gzla` asset slots
+  currently installed on the card (empty `[]` when none are installed yet).
   A runtime package also carries `dependents` (sorted IDs of installed apps
   and services that reference it directly or transitively) and, when
   `origin.json` exists inside its folder, `origin`.
@@ -225,13 +235,17 @@ satisfy the plan's references like staged ones, and are read back in step 7.
 
 1. Checks the arguments: names are one path component, not starting with
    `.`, at most 240 bytes, not `plan.json`, `plan.json.new` or
-   `results.json`; `plan.schema` (when given) is `1` or `2`; every `install`
-   in the plan names one of `files` with the same `size` and `sha256`, and
-   for `schema: 2` may also carry `assets` (up to 8 entries of
-   `{"name","mount"?,"size","sha256","file"?,"reuse"?}`), where every entry
-   with `!reuse` (and any entry that also supplies `file`) names a `*.gzla`
-   in `files` with matching `size` and `sha256`; every `system` names one of
-   `dirs`. Directories may hold only regular files and directories.
+   `results.json`; `plan.schema` (when given) is `1`, `2` or `3`; every
+   `install` in the plan names one of `files` with the same `size` and
+   `sha256`, and for `schema >= 2` may also carry `assets` (up to 8 entries
+   of `{"name","mount"?,"size","sha256","file"?,"reuse"?}`), where every
+   entry with `!reuse` (and any entry that also supplies `file`) names a
+   `*.gzla` in `files` with matching `size` and `sha256`; for `schema: 3`,
+   changes may also use `op: "asset_add"` (carrying `name`, optional
+   `mount`, `size`, `sha256`, and a `*.gzla` `file` in `files`, either flat
+   or inside an `asset` object) and `op: "asset_remove"` (carrying `name`);
+   every `system` names one of `dirs`. Directories may hold only regular
+   files and directories.
 2. Reads every host file and checks its size and SHA-256 (`checksum`),
    then checks the entries without `src` against the card as above. A
    rejected request writes nothing.
@@ -268,8 +282,9 @@ Progress covers hashing, copying and reading back.
  "favorite": true}
 ```
 
-Installs or updates an app (including Schema 4 split-asset apps with
-companion `.gzla` packs) or runtime (`kind = "runtime"` in Schema 3) on
+Installs or updates an app (including Schema 4 split-asset apps and Schema 5
+asset-slot apps with companion `.gzla` packs) or runtime (`kind = "runtime"`
+in Schema 3) on
 the card, as the handheld's own installer does it: gizlet/os
 `gizlet inbox apply`, which runs `Store::install_local` and
 `Library::install_as` (`launcher/src/inbox.rs`, `store.rs`, `apps.rs`).
@@ -286,12 +301,17 @@ the matching origin.
 - `size`, `sha256`: the package's (hex in either case; the origin records
   it in lower case).
 - `assets`: optional array (required for Schema 4, forbidden for Schemas
-  1–3; 1 to 8 entries) naming the companion `.gzla` asset packs in the exact
-  order declared in `manifest.json`:
-  - `name`: `^[a-z0-9][a-z0-9._-]{0,31}$`, unique across `assets`.
+  1–3, optional for Schema 5; up to 8 entries). For Schema 4 it names all
+  companion `.gzla` asset packs in the exact order declared in
+  `manifest.json`. For Schema 5 it names only the hosted (`download: true`)
+  `.gzla` slots to install: every required hosted slot (`download: true` and
+  `required: true`) must be present, optional (`required: false`) hosted
+  slots may be omitted (or passed with `reuse: true` on update to keep
+  already-installed DLCs), and `download: false` slots must not be supplied:
+  - `name`: `^[a-z0-9][a-z0-9._-]{0,31}$` (no `..`), unique across `assets`.
   - `mount`: optional normalized relative POSIX subpath inside the app
-    folder (default `""`; no leading/trailing `/`, `..`, `\`, `:`, or
-    `.gizlet`/`.gizlet/*`).
+    folder (default `""`, at most 200 bytes, no control characters, no
+    leading/trailing `/`, `..`, `\`, `:`, or `.gizlet`/`.gizlet/*`).
   - `size`, `sha256`: the `.gzla` file's byte length and 64-hex SHA-256.
   - `src`, `inbox`, `reuse`: at least one must be given; `src` (host `.gzla`
     path) and `inbox` (`*.gzla` filename in `device/inbox/`) are mutually
@@ -308,9 +328,11 @@ the matching origin.
 - `origin`: the Store repository it comes from (`repo` `github.com/<owner>/<repo>`
   or `gizlet.io/<owner>/<slug>`, optional `repository_id`, optional `tag` /
   `category`, `channel` `stable` or `dev`), or `null` (or left out) for a
-  package from a file. For Schema 4 apps, `origins.json` and `pending.json`
-  also persist `assets: [{"name","mount","size","sha256"}]` (omitted when
-  empty so single-package `origins.json` stays unchanged).
+  package from a file. For Schema 4/5 apps, `origins.json` and `pending.json`
+  also persist `assets: [{"name","mount","size","sha256"}]` for the hosted
+  assets actually installed, in `manifest.json` order (omitted when none are
+  installed so single-package and unhosted-only `origins.json` entries stay
+  unchanged).
 - `favorite`: star an app on Home (left out: `false`; ignored for runtimes).
 
 Result: `{"id":"io.gizlet.hello","version":"1.0.0","files":N,"bytes":N,"replaced":"0.9.0"|null,"starred":bool}`:
@@ -335,13 +357,22 @@ Every check runs before the first write; a refused install writes nothing.
    ignored); at most 8 GiB unpacked (4 GiB combined for Schema 4); a
    `manifest.json` of at most 64 KiB and a `CHECKSUMS` of at most 4 MiB.
 3. `manifest.json`, as `Manifest::parse` reads it (serde_json; schemas 1, 2,
-   3 and 4, kinds `app`, `service`, and `runtime`): its `id` is `app`
+   3, 4 and 5, kinds `app`, `service`, and `runtime`): its `id` is `app`
    (`invalid`); a service is `unsupported` (services still go through the
-   inbox); `schema: 4` is allowed only for `app` and `service` (never
-   `runtime`) and requires non-empty `assets` matching the request's
-   `assets` 1-to-1 in order, `name`, normalized `mount`, `size` and `sha256`
-   (`assets` is forbidden on schemas 1–3); runtimes must declare `rootfs`
-   and may omit `entry`; schema 3/4 apps with `runner` may omit `entry`;
+   inbox); `schema: 4` and `schema: 5` are allowed only for `app` and
+   `service` (never `runtime`) and require 1 to 8 `assets` entries
+   (`assets` is forbidden on schemas 1–3). Schema 4 requires exact 1-to-1
+   matching of the request's `assets` in order, `name`, normalized `mount`,
+   `size` and `sha256`. Schema 5 accepts per-slot `kind` (`"dir"` default
+   or `"file"`, where `"file"` requires non-empty `mount` and
+   `download: false`), `download`
+   (`true` default; `size`/`sha256` required when `true` and forbidden when
+   `false`), `required` (`true` default), `title`, `titles`, and `detect`
+   (up to 4 rule objects), requires non-overlapping mounts among locally
+   mountable slots (`download: false` or declaring `detect`), and matches
+   request `assets` against declared `download: true` slots (requiring all
+   `download: true && required: true` slots). Runtimes must declare `rootfs`
+   and may omit `entry`; schema 3–5 apps with `runner` may omit `entry`;
    `payload` and `mount_names` components are validated; `runner` and
    `runtimes` dependencies are validated; its `target` must run on the card
    (`target`): the first of `device/info.json`'s `targets`,
@@ -352,19 +383,21 @@ Every check runs before the first write; a refused install writes nothing.
    names its entry (`invalid`), each file inflates to exactly its size
    (`checksum`), and `CHECKSUMS` (`<hex>  <path>` lines, every file but
    itself listed once) matches them (`checksum`); `rootfs`, `payload`,
-   `settings` (Schema 4) and native binary `entry` (no `runner`) exist as
-   files in the code `.gzl` (`invalid`); for Schema 4 apps with `runner`
-   and no `payload`, `entry` may live in the code `.gzl` or in any mounted
-   `.gzla`; a musl entry file present in the package with a program
-   interpreter is refused (`target`). For Schema 4, every `.gzla` is
-   checked by the same zip and `CHECKSUMS` rules plus root `asset.json`
-   (`schema: 1`, matching `id`, `name`, and `mount`; `version`, `target`
-   and `tier` forbidden), no `manifest.json` anywhere, no `.gizlet/`
-   entries (also forbidden in Schema 4 code `.gzl`), combined entries ≤
-   20 000, combined unpacked bytes ≤ 4 GiB, and pairwise path disjointness
-   (case-insensitive) across code `.gzl` and all mounted `.gzla` paths.
-   `asset.json` and `CHECKSUMS` from `.gzla` are not unpacked into
-   `<mount>/`; each `.gzla`'s `CHECKSUMS` is stored at
+   `settings` (Schema 4/5) and native binary `entry` (no `runner`) exist as
+   files in the code `.gzl` (`invalid`); for Schema 4/5 apps with `runner`
+   and no `payload`, `entry` may live in the code `.gzl`, in any mounted
+   `.gzla`, or (Schema 5) equal a `download: false && kind: "file"` slot's
+   `mount` or lie under a `download: false && kind: "dir"` slot's `mount`;
+   a musl entry file present in the package with a program interpreter is
+   refused (`target`). For Schema 4/5, every `.gzla` is checked by the same
+   zip and `CHECKSUMS` rules plus root `asset.json` (`schema: 1`, matching
+   `id`, `name`, and `mount`; `version`, `target` and `tier` forbidden), no
+   `manifest.json` anywhere, no `.gizlet/` entries (also forbidden in Schema
+   4/5 code `.gzl`), combined entries ≤ 20 000, combined unpacked bytes ≤
+   4 GiB, pairwise path disjointness (case-insensitive) across code `.gzl`
+   and all mounted `.gzla` paths, and disjointness from non-empty
+   `download: false` slot mounts. `asset.json` and `CHECKSUMS` from `.gzla`
+   are not unpacked into `<mount>/`; each `.gzla`'s `CHECKSUMS` is stored at
    `.gizlet/assets/<name>.CHECKSUMS` (mode 0644).
 5. Not installed as another kind in `device/packages/{apps,services,runtimes}/`
    (`invalid`).
@@ -440,6 +473,80 @@ missing), the folder is deleted, and for apps any runtimes under
 `device/packages/runtimes/` no longer reachable from remaining apps or
 services are removed the same way. The data each profile keeps for the app
 (`profiles/*/apps/<id>/`) stays, as on the handheld.
+
+### `asset_add`
+
+```json
+{"app": "io.gizlet.pm-gta-sa",
+ "asset": {
+   "name": "zh-patch",
+   "mount": "patches/zh",
+   "size": 12582912,
+   "sha256": "<64 hex digits>",
+   "src": "/tmp/zh-patch.gzla"
+ }}
+```
+
+Installs or replaces a single hosted (`download: true`) `.gzla` asset pack
+into an already installed Schema 4 or Schema 5 app or service under
+`device/packages/{apps,services}/<id>/`, and syncs `device/store/origins.json`
+when that package has a Store origin.
+
+- `app`: the installed package's ID (when `app` is omitted, a string `id`
+  is accepted as an alias for one-shot or non-numeric callers).
+- `asset`: object describing the `.gzla` pack:
+  - `name`, `mount` (optional, default `""`), `size`, `sha256`: must match
+    the corresponding `download: true` slot in the installed `manifest.json`
+    (`not_found` when the package or slot is missing, `invalid` for
+    `download: false` or mount mismatch, `checksum` for `size`/`sha256`
+    mismatch).
+  - `src` (host path), `path` (alias for `src`), or `inbox` (`*.gzla` in
+    `device/inbox/`): exactly one must be given.
+
+Every check runs before the first write: `.gzla` size/SHA-256, zip and
+`CHECKSUMS` integrity, root `asset.json` (Schema 1 matching `id`, `name`,
+and `mount`), combined entry/size limits (20 000 entries, 4 GiB unpacked),
+case-insensitive collision checks against code files, other installed
+assets, and `download: false` slot mounts, plus free space and directory
+block room. When replacing or resuming an interrupted `asset_add`, existing
+files owned by that slot whose mode, size, and SHA-256 already match are
+kept in place without rewriting blocks, stale files and now-empty parent
+directories are removed, `.gizlet/assets/.adding-<name>.CHECKSUMS` is
+written first and atomically published to `.gizlet/assets/<name>.CHECKSUMS`
+in one block write (`dirblk_rename` or `dirblk_swap`), and `origins.json`
+is updated in `manifest.json` order.
+
+Result: `{"id":"io.gizlet.pm-gta-sa","name":"zh-patch","mount":"patches/zh","files":N,"bytes":N,"replaced":bool}`
+(`files` and `bytes` count the mounted asset files plus
+`.gizlet/assets/<name>.CHECKSUMS`). Emits progress events in `serve`.
+
+### `asset_remove`
+
+```json
+{"app": "io.gizlet.pm-gta-sa", "name": "zh-patch"}
+```
+
+Removes an installed optional (`required: false`, `download: true`) hosted
+asset pack from an installed app or service under
+`device/packages/{apps,services}/<id>/`, keeping the base package, other
+assets, and every profile's saves intact.
+
+- `app`: the installed package's ID (or string `id` when `app` is omitted).
+- `name`: asset slot name declared in the installed `manifest.json`.
+  Returns `not_found` when the package or slot is missing, `asset_required`
+  when the slot has `required: true`, and `invalid` for `download: false`.
+
+When the slot is not installed on disk, writes nothing (unless cleaning a
+stale `origins.json` asset record) and returns
+`{"id":"...","name":"...","removed":false,"files":0,"bytes":0}`.
+Otherwise, validates every path in `.gizlet/assets/<name>.CHECKSUMS`
+against path-safety rules and verifies none overlaps code files or other
+installed assets, drops the asset from `origins.json` first, unlinks every
+regular file listed in `.CHECKSUMS` (releasing inodes before unlinking),
+removes now-empty parent directories up to `<pkg_dir>` (never removing
+`<pkg_dir>` or `.gizlet`), and removes `.gizlet/assets/<name>.CHECKSUMS`.
+
+Result: `{"id":"io.gizlet.pm-gta-sa","name":"zh-patch","removed":true,"files":N,"bytes":N}`.
 
 ### `check`
 

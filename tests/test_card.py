@@ -619,8 +619,8 @@ def test_stage_and_info_inbox_v2():
 
     # Validation rejections leave card untouched.
     before = sha256_file(img)
-    # 1. Unsupported plan schema 3.
-    gc("stage", {"plan": dict(plan_v2, schema=3), "files": [kept_code, kept_asset]},
+    # 1. Unsupported plan schema 4.
+    gc("stage", {"plan": dict(plan_v2, schema=4), "files": [kept_code, kept_asset]},
        dev=img, ok="invalid")
     # 2. Schema 1 with non-empty install assets.
     gc("stage", {"plan": dict(plan_v2, schema=1), "files": [kept_code, kept_asset]},
@@ -656,6 +656,96 @@ def test_stage_and_info_inbox_v2():
     bad_mnt["changes"][0]["assets"][0]["mount"] = ".gizlet/x"
     gc("stage", {"plan": bad_mnt, "files": [kept_code, kept_asset]}, dev=img, ok="invalid")
     eq(sha256_file(img), before, "rejected inbox v2 stages wrote nothing")
+    fsck(img)
+
+
+@test
+def test_stage_inbox_v3():
+    """Inbox v3: plan.json schema 3 with asset_add (flat & nested) and asset_remove."""
+    import zipfile
+    img = base_fs()
+    d = fresh_dir("inbox-v3")
+    dlc_path = os.path.join(d, "io.gizlet.pm-gta-sa-assets-zh-patch.gzla")
+    with zipfile.ZipFile(dlc_path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("asset.json", b'{"schema":1,"id":"io.gizlet.pm-gta-sa","name":"zh-patch","mount":"patches/zh"}')
+        z.writestr("CHECKSUMS", b"")
+        z.writestr("ui.dat", b"z" * 16384)
+    f_dlc = {"name": os.path.basename(dlc_path), "src": dlc_path,
+             "size": os.path.getsize(dlc_path), "sha256": sha256_file(dlc_path)}
+
+    plan_v3 = {
+        "schema": 3,
+        "id": "20261217T000000Z-v3",
+        "from": "gizlet-card tests",
+        "changes": [
+            {
+                "op": "asset_add",
+                "id": "io.gizlet.pm-gta-sa",
+                "kind": "app",
+                "name": "zh-patch",
+                "mount": "patches/zh",
+                "file": f_dlc["name"],
+                "size": f_dlc["size"],
+                "sha256": f_dlc["sha256"],
+            },
+            {
+                "op": "asset_remove",
+                "id": "io.gizlet.pm-gta-sa",
+                "kind": "app",
+                "name": "hd-textures",
+            },
+        ],
+    }
+    r = gc("stage", {"plan": plan_v3, "files": [f_dlc], "dirs": []}, dev=img)
+    eq(r, {"written": f_dlc["size"], "verified": True})
+    fsck(img)
+    eq(gc("info", dev=img)["plan"], plan_v3, "info returns schema 3 plan")
+
+    # Nested asset object form in plan schema 3 is also accepted.
+    kept_dlc = {k: f_dlc[k] for k in ("name", "size", "sha256")}
+    plan_v3_nested = {
+        "schema": 3,
+        "id": "20261217T000001Z-v3",
+        "from": "gizlet-card tests",
+        "changes": [
+            {
+                "op": "asset_add",
+                "id": "io.gizlet.pm-gta-sa",
+                "kind": "app",
+                "asset": {
+                    "name": "zh-patch",
+                    "mount": "patches/zh",
+                    "file": f_dlc["name"],
+                    "size": f_dlc["size"],
+                    "sha256": f_dlc["sha256"],
+                },
+            },
+        ],
+    }
+    r2 = gc("stage", {"plan": plan_v3_nested, "files": [kept_dlc]}, dev=img)
+    eq(r2, {"written": 0, "verified": True})
+    fsck(img)
+
+    before = sha256_file(img)
+    # Schema 2 rejects asset_add and asset_remove.
+    gc("stage", {"plan": dict(plan_v3, schema=2), "files": [kept_dlc]}, dev=img, ok="invalid")
+    gc("stage", {"plan": {"schema": 2, "id": "x", "changes": [plan_v3["changes"][1]]},
+                 "files": []}, dev=img, ok="invalid")
+    # Missing .gzla in files[], wrong sha256, wrong size, bad name, bad mount, bad ext.
+    gc("stage", {"plan": plan_v3, "files": []}, dev=img, ok="invalid")
+    bad = json.loads(json.dumps(plan_v3))
+    bad["changes"][0]["sha256"] = "0" * 64
+    gc("stage", {"plan": bad, "files": [kept_dlc]}, dev=img, ok="invalid")
+    bad = json.loads(json.dumps(plan_v3))
+    bad["changes"][0]["size"] = f_dlc["size"] + 1
+    gc("stage", {"plan": bad, "files": [kept_dlc]}, dev=img, ok="invalid")
+    bad = json.loads(json.dumps(plan_v3))
+    bad["changes"][0]["mount"] = ".gizlet/bad"
+    gc("stage", {"plan": bad, "files": [kept_dlc]}, dev=img, ok="invalid")
+    bad = json.loads(json.dumps(plan_v3))
+    bad["changes"][1]["name"] = "BadName"
+    gc("stage", {"plan": bad, "files": [kept_dlc]}, dev=img, ok="invalid")
+    eq(sha256_file(img), before, "rejected inbox v3 stages wrote nothing")
     fsck(img)
 
 

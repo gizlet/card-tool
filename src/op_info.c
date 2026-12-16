@@ -36,6 +36,50 @@ static cJSON *read_json_at(const char *dir, const char *name)
 
 static unsigned long long tree_bytes(ext2_ino_t dir, int depth);
 
+/* Sorted names of hosted assets installed on disk under <pkg_dir>/.gizlet/assets/<name>.CHECKSUMS.
+ * Returns NULL when the package declares no assets and has no archived asset CHECKSUMS files. */
+static cJSON *installed_assets_list(ext2_ino_t pkg_dir, const cJSON *manifest)
+{
+	const cJSON *mf_assets = cJSON_GetObjectItemCaseSensitive(manifest, "assets");
+	int has_mf_assets = cJSON_IsArray(mf_assets) && cJSON_GetArraySize(mf_assets) > 0;
+	ext2_ino_t giz_ino = 0, assets_ino = 0;
+	struct ext2_inode_large inode;
+	struct fsx_entry *e = NULL;
+	size_t n = 0, i;
+	cJSON *list = NULL;
+
+	if (!fsx_lookup(pkg_dir, ".gizlet", &giz_ino) &&
+	    !fsx_read_inode(giz_ino, &inode) && LINUX_S_ISDIR(inode.i_mode) &&
+	    !fsx_lookup(giz_ino, "assets", &assets_ino) &&
+	    !fsx_read_inode(assets_ino, &inode) && LINUX_S_ISDIR(inode.i_mode) &&
+	    !fsx_list(assets_ino, &e, &n)) {
+		for (i = 0; i < n; i++) {
+			const char *name = e[i].name;
+			size_t len = strlen(name);
+			char stem[64];
+
+			if (name[0] == '.' || len <= 10 || strcmp(name + len - 10, ".CHECKSUMS"))
+				continue;
+			if (len - 10 >= sizeof(stem) || !gc_asset_name_ok(name, len - 10))
+				continue;
+			if (fsx_read_inode(e[i].ino, &inode) || !LINUX_S_ISREG(inode.i_mode)) {
+				gc_clear_error();
+				continue;
+			}
+			memcpy(stem, name, len - 10);
+			stem[len - 10] = 0;
+			if (!list)
+				list = cJSON_CreateArray();
+			cJSON_AddItemToArray(list, cJSON_CreateString(stem));
+		}
+		fsx_free_list(e, n);
+	}
+	gc_clear_error();
+	if (!list && has_mf_assets)
+		list = cJSON_CreateArray();
+	return list;
+}
+
 static void add_packages(cJSON *list, const char *kind, const char *path)
 {
 	ext2_ino_t dir = find_dir(path);
@@ -74,6 +118,11 @@ static void add_packages(cJSON *list, const char *kind, const char *path)
 				cJSON_AddItemToObject(p, "origin", origin);
 			else
 				cJSON_Delete(origin);
+		} else {
+			cJSON *installed = installed_assets_list(e[i].ino, manifest);
+
+			if (installed)
+				cJSON_AddItemToObject(p, "installed_assets", installed);
 		}
 		/* What an uninstall frees: apps.rs disk_size, every file's bytes. */
 		cJSON_AddItemToObject(p, "bytes", gc_num((long long) tree_bytes(e[i].ino, 0)));

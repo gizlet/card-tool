@@ -1395,6 +1395,7 @@ def test_schema4_split_install_and_reuse():
     info1 = lib.gc("info", dev=img)
     pinfo = [p for p in info1["packages"] if p["id"] == app][0]
     eq(pinfo["manifest"]["schema"], 4, "info schema 4")
+    eq(pinfo["installed_assets"], ["common", "hd", "root-pack"], "info installed_assets")
     eq(pinfo["bytes"], r1["bytes"], "info bytes matches install result")
     eq(info1["origins"][app]["assets"], origins[app]["assets"], "info origins assets")
 
@@ -1976,6 +1977,723 @@ def test_crash_schema4_and_reuse():
     n2, seen2 = run_cuts(full1, req_reuse, {"v1": state_v1, "v2": state_v2}, "cr4-reuse")
     check(seen2.get("v1", 0) > 0 and seen2.get("v2", 0) > 0, f"reuse cuts: {seen2}")
     return f"fresh {n1} writes {seen1}; reuse {n2} writes {seen2}"
+
+
+# ---- Schema 5 asset slots, optional DLCs, asset_add and asset_remove ----
+
+def schema5_code_pkg(app, version, assets_meta, files=None, entry="port.sh", **mfargs):
+    """A Schema 5 code .gzl declaring asset slots."""
+    fs = list(files if files is not None else [
+        dict(name="port.sh", data=b"#!/bin/sh\necho " + version.encode() + b"\n", mode=0o100755),
+    ])
+    return package(app, version, files=fs, schema=5, kind="app", entry=entry,
+                   assets=assets_meta, **mfargs)
+
+
+@test
+def test_schema5_install_and_info():
+    """Schema 5 install: unhosted download=false dir & file slots, runner entry absent
+    from .gzl, optional DLC omitted on install, info installed_assets, and reuse update."""
+    img = base_image("s5.img", size=64 * MiB)
+
+    # 1. pm-gta-sa style: download=false root dir + optional hosted DLC omitted at install.
+    app = "io.gizlet.pm-gta-sa"
+    zh_gzla = asset_pack(app, "zh-patch", "patches/zh", files=[
+        dict(name="fonts/zh.ttf", data=b"TTF" + b"z" * 8000, mode=0o100644),
+        dict(name="apply.sh", data=b"#!/bin/sh\necho zh\n", mode=0o100755),
+    ])
+    p_zh = write_pkg("gtasa-zh.gzla", zh_gzla)
+    gtasa_slots = [
+        {
+            "name": "gamedata",
+            "title": "GTA: San Andreas Data",
+            "titles": {"zh-CN": "圣安地列斯游戏数据"},
+            "kind": "dir",
+            "mount": "",
+            "download": False,
+            "required": True,
+            "detect": [{
+                "dirs": ["gtasa", "gtasa_zh"],
+                "files": ["libGTASA.so", "CINFO.BIN", "assets/Fonts/GTALICENSE-REGULAR.TTF"],
+            }],
+        },
+        {
+            "name": "zh-patch",
+            "title": "Simplified Chinese UI Pack",
+            "titles": {"zh-CN": "简体中文界面扩展包"},
+            "kind": "dir",
+            "mount": "patches/zh",
+            "download": True,
+            "required": False,
+            "size": len(zh_gzla),
+            "sha256": sha(zh_gzla),
+        },
+    ]
+    gtasa_v1 = schema5_code_pkg(app, "0.1.0", gtasa_slots, runner="github.com/gizlet/runtime-pm",
+                                platform="portmaster")
+    p_gtasa_v1 = write_pkg("gtasa-0.1.0.gzl", gtasa_v1)
+    origin_gtasa = {"repo": "github.com/gizlet/pm-gta-sa", "repository_id": 2001, "channel": "stable"}
+    r = lib.gc("install", {
+        "app": app, "src": p_gtasa_v1, "size": len(gtasa_v1), "sha256": sha(gtasa_v1),
+        "origin": origin_gtasa,
+    }, dev=img)
+    eq((r["id"], r["version"], r["replaced"]), (app, "0.1.0", None))
+    lib.fsck(img)
+
+    info = lib.gc("info", dev=img)
+    pinfo = [p for p in info["packages"] if p["id"] == app][0]
+    eq(pinfo["manifest"]["schema"], 5)
+    eq(pinfo["manifest"]["assets"], gtasa_slots)
+    eq(pinfo["installed_assets"], [], "no hosted DLC installed yet")
+    eq(pinfo["bytes"], r["bytes"])
+    check("assets" not in info["origins"][app], "origins omits assets when none installed")
+
+    # 2. ROM empty-shell style: kind="file", download=false, runner + entry ABSENT from .gzl!
+    rom_app = "io.gizlet.s.castlevania-aria-of-sorrow"
+    rom_slots = [{
+        "name": "rom",
+        "title": "GBA ROM",
+        "titles": {"zh-CN": "GBA 游戏 ROM"},
+        "kind": "file",
+        "mount": "rom/castlevania-aria-of-sorrow.gba",
+        "download": False,
+        "required": True,
+        "detect": [{
+            "extensions": [".gba"],
+            "checks": [
+                {"offset": 160, "equals": "CASTLEVANIA2"},
+                {"offset": 172, "equals": ["A2CE", "A2CJ", "A2CP"]},
+            ],
+        }],
+    }]
+    rom_pkg = schema5_code_pkg(rom_app, "1.0.0", rom_slots,
+                               files=[dict(name="icon.png", data=b"\x89PNG\r\n\x1a\n")],
+                               entry="rom/castlevania-aria-of-sorrow.gba",
+                               runner="github.com/gizlet/runtime-rag",
+                               args=["--core", "mgba"], platform="gba")
+    p_rom = write_pkg("castlevania-1.0.0.gzl", rom_pkg)
+    r_rom = lib.gc("install", {
+        "app": rom_app, "src": p_rom, "size": len(rom_pkg), "sha256": sha(rom_pkg),
+        "origin": {"repo": "gizlet.io/gizlet/castlevania-aria-of-sorrow", "channel": "stable"},
+    }, dev=img)
+    eq((r_rom["id"], r_rom["version"]), (rom_app, "1.0.0"))
+    lib.fsck(img)
+    info = lib.gc("info", dev=img)
+    rom_info = [p for p in info["packages"] if p["id"] == rom_app][0]
+    eq(rom_info["installed_assets"], [])
+    check("rom/castlevania-aria-of-sorrow.gba" not in lib.ls_tree(img, f"{APPS}/{rom_app}"))
+
+    # 3. download=false non-empty dir slot with runner entry strictly under mount/.
+    dir_app = "io.gizlet.s.dir-shell"
+    dir_slots = [{
+        "name": "gamedata", "kind": "dir", "mount": "data", "download": False, "required": True,
+    }]
+    dir_pkg = schema5_code_pkg(dir_app, "1.0.0", dir_slots,
+                               files=[dict(name="readme.txt", data=b"shell")],
+                               entry="data/boot.sh", runner="github.com/gizlet/runtime-pm")
+    p_dir = write_pkg("dir-shell-1.0.0.gzl", dir_pkg)
+    lib.gc("install", {"app": dir_app, "src": p_dir, "size": len(dir_pkg), "sha256": sha(dir_pkg)},
+           dev=img)
+    lib.fsck(img)
+
+    # 4. Mixed required hosted + optional hosted + unhosted, passed out of order,
+    #    followed by reuse update keeping optional DLC, then update dropping optional DLC.
+    mix_app = "io.gizlet.sky5"
+    base_gzla = asset_pack(mix_app, "common", "assets", files=[
+        dict(name="world.pak", data=b"W" * 32000),
+    ])
+    p_base = write_pkg("sky5-common.gzla", base_gzla)
+    dlc_gzla = asset_pack(mix_app, "hd", "assets/hd", files=[
+        dict(name="tex4k.dds", data=b"H" * 16000),
+    ])
+    p_dlc = write_pkg("sky5-hd.gzla", dlc_gzla)
+    mix_slots = [
+        {"name": "local-mods", "kind": "dir", "mount": "mods", "download": False, "required": False},
+        {"name": "common", "kind": "dir", "mount": "assets", "download": True, "required": True,
+         "size": len(base_gzla), "sha256": sha(base_gzla)},
+        {"name": "hd", "kind": "dir", "mount": "assets/hd", "download": True, "required": False,
+         "size": len(dlc_gzla), "sha256": sha(dlc_gzla)},
+    ]
+    mix_v1 = schema5_code_pkg(mix_app, "1.0.0", mix_slots)
+    p_mix_v1 = write_pkg("sky5-1.0.0.gzl", mix_v1)
+    mix_origin = {"repo": "gizlet.io/alice/sky5", "repository_id": 2002, "channel": "stable"}
+    # Pass [hd, common] in reverse order of manifest.json!
+    lib.gc("install", {
+        "app": mix_app, "src": p_mix_v1, "size": len(mix_v1), "sha256": sha(mix_v1),
+        "origin": mix_origin,
+        "assets": [
+            {"name": "hd", "mount": "assets/hd", "size": len(dlc_gzla),
+             "sha256": sha(dlc_gzla), "src": p_dlc},
+            {"name": "common", "mount": "assets", "size": len(base_gzla),
+             "sha256": sha(base_gzla), "src": p_base},
+        ],
+    }, dev=img)
+    lib.fsck(img)
+    info = lib.gc("info", dev=img)
+    mix_info = [p for p in info["packages"] if p["id"] == mix_app][0]
+    eq(mix_info["installed_assets"], ["common", "hd"])
+    # origins.json stores assets in manifest.json declaration order: [common, hd].
+    eq([a["name"] for a in info["origins"][mix_app]["assets"]], ["common", "hd"])
+    ino_common, _, _ = stat_inode(img, f"/{APPS}/{mix_app}/assets/world.pak")
+    ino_hd, _, _ = stat_inode(img, f"/{APPS}/{mix_app}/assets/hd/tex4k.dds")
+
+    # Update v1.1.0 reusing BOTH common and optional hd via hard-links.
+    mix_v2 = schema5_code_pkg(mix_app, "1.1.0", mix_slots)
+    p_mix_v2 = write_pkg("sky5-1.1.0.gzl", mix_v2)
+    lib.gc("install", {
+        "app": mix_app, "src": p_mix_v2, "size": len(mix_v2), "sha256": sha(mix_v2),
+        "origin": mix_origin,
+        "assets": [
+            {"name": "common", "mount": "assets", "size": len(base_gzla),
+             "sha256": sha(base_gzla), "reuse": True},
+            {"name": "hd", "mount": "assets/hd", "size": len(dlc_gzla),
+             "sha256": sha(dlc_gzla), "reuse": True},
+        ],
+    }, dev=img)
+    lib.fsck(img)
+    eq(stat_inode(img, f"/{APPS}/{mix_app}/assets/world.pak")[:2], (ino_common, 1))
+    eq(stat_inode(img, f"/{APPS}/{mix_app}/assets/hd/tex4k.dds")[:2], (ino_hd, 1))
+
+    # Update v1.2.0 omitting optional hd (keeping only required common via reuse).
+    mix_v3 = schema5_code_pkg(mix_app, "1.2.0", mix_slots)
+    p_mix_v3 = write_pkg("sky5-1.2.0.gzl", mix_v3)
+    lib.gc("install", {
+        "app": mix_app, "src": p_mix_v3, "size": len(mix_v3), "sha256": sha(mix_v3),
+        "origin": mix_origin,
+        "assets": [
+            {"name": "common", "mount": "assets", "size": len(base_gzla),
+             "sha256": sha(base_gzla), "reuse": True},
+        ],
+    }, dev=img)
+    lib.fsck(img)
+    info = lib.gc("info", dev=img)
+    mix_info = [p for p in info["packages"] if p["id"] == mix_app][0]
+    eq(mix_info["installed_assets"], ["common"])
+    eq([a["name"] for a in info["origins"][mix_app]["assets"]], ["common"])
+    check("assets/hd/tex4k.dds" not in lib.ls_tree(img, f"{APPS}/{mix_app}"))
+
+
+@test
+def test_schema5_asset_add_and_remove():
+    """asset_add and asset_remove: serve + one-shot, app/id & src/path/inbox forms,
+    replace/repair in place, empty parent dir cleanup, required refusal, origins sync,
+    local app, service package, and safety rejections."""
+    img = base_image("s5ops.img", size=64 * MiB)
+    app = "io.gizlet.pm-gta-sa"
+
+    base_gzla = asset_pack(app, "base", "base", files=[
+        dict(name="core.bin", data=b"CORE" * 2048),
+    ])
+    p_base = write_pkg("s5ops-base.gzla", base_gzla)
+
+    zh_gzla = asset_pack(app, "zh-patch", "patches/zh", files=[
+        dict(name="sub/ui.dat", data=b"ZH-UI" * 4096, mode=0o100644),
+        dict(name="sub/apply.sh", data=b"#!/bin/sh\necho ok\n", mode=0o100755),
+        dict(name="unicode/中文.txt", data="简体中文".encode(), mode=0o100644),
+    ])
+    p_zh = write_pkg("s5ops-zh.gzla", zh_gzla)
+
+    root_dlc = asset_pack(app, "hd-pack", "", files=[
+        dict(name="hd/tex.dds", data=b"DDS" * 3000),
+        dict(name="hd_flag.txt", data=b"enabled\n"),
+    ])
+    p_root_dlc = write_pkg("s5ops-hd.gzla", root_dlc)
+
+    slots = [
+        {"name": "gamedata", "kind": "dir", "mount": "gamedata", "download": False, "required": True},
+        {"name": "base", "kind": "dir", "mount": "base", "download": True, "required": True,
+         "size": len(base_gzla), "sha256": sha(base_gzla)},
+        {"name": "zh-patch", "kind": "dir", "mount": "patches/zh", "download": True, "required": False,
+         "size": len(zh_gzla), "sha256": sha(zh_gzla)},
+        {"name": "hd-pack", "kind": "dir", "mount": "", "download": True, "required": False,
+         "size": len(root_dlc), "sha256": sha(root_dlc)},
+        {"name": "opt-local", "kind": "dir", "mount": "optlocal", "download": False, "required": False},
+    ]
+    code = schema5_code_pkg(app, "0.1.0", slots, runner="github.com/gizlet/runtime-pm")
+    p_code = write_pkg("s5ops-code.gzl", code)
+    origin = {"repo": "github.com/gizlet/pm-gta-sa", "repository_id": 3001, "channel": "stable"}
+
+    lib.gc("install", {
+        "app": app, "src": p_code, "size": len(code), "sha256": sha(code),
+        "origin": origin,
+        "assets": [{"name": "base", "mount": "base", "size": len(base_gzla),
+                    "sha256": sha(base_gzla), "src": p_base}],
+    }, dev=img)
+    lib.fsck(img)
+    info0 = lib.gc("info", dev=img)
+    p0 = [p for p in info0["packages"] if p["id"] == app][0]
+    eq(p0["installed_assets"], ["base"])
+    bytes0 = p0["bytes"]
+
+    # 1. asset_add via serve with "app" + "src", verifying progress events and exact bytes.
+    s = lib.Serve(img)
+    r_add, progress = s.request("asset_add", app=app, asset={
+        "name": "zh-patch", "mount": "patches/zh", "size": len(zh_gzla),
+        "sha256": sha(zh_gzla).upper(), "src": p_zh,
+    })
+    eq(s.finish(), 0, "serve exit")
+    lib.fsck(img)
+    eq((r_add["id"], r_add["name"], r_add["mount"], r_add["files"], r_add["replaced"]),
+       (app, "zh-patch", "patches/zh", 4, False))
+    check(progress and all(p["done"] <= p["total"] for p in progress), "progress done <= total")
+    check(all(b["done"] >= a["done"] for a, b in zip(progress, progress[1:])), "progress monotonic")
+
+    tree = lib.ls_tree(img, f"{APPS}/{app}")
+    check("patches/zh/sub/ui.dat" in tree and "patches/zh/sub/apply.sh" in tree)
+    check("patches/zh/unicode/中文.txt" in tree)
+    check("patches/zh/asset.json" not in tree and "patches/zh/CHECKSUMS" not in tree)
+    eq(oct(tree["patches/zh/sub/apply.sh"][0]), oct(0o100755))
+    eq(oct(tree["patches/zh/sub/ui.dat"][0]), oct(0o100644))
+    eq(oct(tree[".gizlet/assets/zh-patch.CHECKSUMS"][0]), oct(0o100644))
+    eq(lib.cat(img, f"/{APPS}/{app}/.gizlet/assets/zh-patch.CHECKSUMS"),
+       zip_member(zh_gzla, "CHECKSUMS"))
+
+    info1 = lib.gc("info", dev=img)
+    p1 = [p for p in info1["packages"] if p["id"] == app][0]
+    eq(p1["installed_assets"], ["base", "zh-patch"])
+    eq(p1["bytes"], bytes0 + r_add["bytes"], "info bytes delta matches asset_add bytes")
+    eq([a["name"] for a in info1["origins"][app]["assets"]], ["base", "zh-patch"])
+
+    # 2. asset_add using Section 07 literal JSON form ("id" + "path" inside "asset") for root-mounted hd-pack.
+    r_hd = lib.gc("asset_add", {
+        "id": app,
+        "asset": {
+            "name": "hd-pack", "mount": "", "size": len(root_dlc),
+            "sha256": sha(root_dlc), "path": p_root_dlc,
+        },
+    }, dev=img)
+    eq((r_hd["id"], r_hd["name"], r_hd["mount"], r_hd["files"], r_hd["replaced"]),
+       (app, "hd-pack", "", 3, False))
+    lib.fsck(img)
+    info2 = lib.gc("info", dev=img)
+    p2 = [p for p in info2["packages"] if p["id"] == app][0]
+    eq(p2["installed_assets"], ["base", "hd-pack", "zh-patch"])
+    eq([a["name"] for a in info2["origins"][app]["assets"]], ["base", "zh-patch", "hd-pack"],
+       "origins assets ordered by manifest.json")
+
+    # 3. Replace / repair zh-patch in place: intact file keeps inode, tampered file gets repaired!
+    ino_intact, _, _ = stat_inode(img, f"/{APPS}/{app}/patches/zh/sub/apply.sh")
+    lib.debugfs(img, [f"rm /{APPS}/{app}/patches/zh/sub/ui.dat"], write=True)
+    put_file(img, f"/{APPS}/{app}/patches/zh/sub/ui.dat", b"CORRUPT", 0o644)
+    r_rep = lib.gc("asset_add", {
+        "app": app,
+        "asset": {"name": "zh-patch", "mount": "patches/zh", "size": len(zh_gzla),
+                  "sha256": sha(zh_gzla), "src": p_zh},
+    }, dev=img)
+    eq(r_rep["replaced"], True)
+    lib.fsck(img)
+    eq(stat_inode(img, f"/{APPS}/{app}/patches/zh/sub/apply.sh")[:2], (ino_intact, 1),
+       "unchanged file reused in place")
+    eq(lib.cat(img, f"/{APPS}/{app}/patches/zh/sub/ui.dat"), b"ZH-UI" * 4096,
+       "tampered file repaired")
+
+    # 4. Refuse asset_remove on required=true slots (both hosted and unhosted) -> asset_required.
+    before = lib.sha256_file(img)
+    lib.gc("asset_remove", {"app": app, "name": "base"}, dev=img, ok="asset_required")
+    lib.gc("asset_remove", {"app": app, "name": "gamedata"}, dev=img, ok="asset_required")
+    lib.gc("asset_remove", {"app": app, "name": "opt-local"}, dev=img, ok="invalid")
+    eq(lib.sha256_file(img), before, "refused asset_remove wrote nothing")
+
+    # 5. asset_remove on zh-patch (using Section 07 "id" form): prunes empty patches/zh and patches/,
+    #    keeps .gizlet, <pkg_dir>, base, hd-pack, and code files intact.
+    bytes_before_rm = lib.gc("info", dev=img)["packages"][0]["bytes"]
+    r_rm = lib.gc("asset_remove", {"id": app, "name": "zh-patch"}, dev=img)
+    eq((r_rm["id"], r_rm["name"], r_rm["removed"], r_rm["files"], r_rm["bytes"]),
+       (app, "zh-patch", True, 4, r_add["bytes"]))
+    lib.fsck(img)
+    tree_after = lib.ls_tree(img, f"{APPS}/{app}")
+    check("patches" not in tree_after and "patches/zh" not in tree_after,
+          "empty parent directories pruned up to pkg_dir")
+    check(".gizlet/assets/zh-patch.CHECKSUMS" not in tree_after)
+    check(".gizlet" in tree_after and ".gizlet/assets" in tree_after, ".gizlet preserved")
+    check("port.sh" in tree_after and "base/core.bin" in tree_after and "hd/tex.dds" in tree_after)
+    info3 = lib.gc("info", dev=img)
+    p3 = [p for p in info3["packages"] if p["id"] == app][0]
+    eq(p3["installed_assets"], ["base", "hd-pack"])
+    eq(p3["bytes"], bytes_before_rm - r_rm["bytes"])
+    eq([a["name"] for a in info3["origins"][app]["assets"]], ["base", "hd-pack"])
+
+    # Removing zh-patch again is a no-op returning removed: false and writing nothing.
+    before = lib.sha256_file(img)
+    eq(lib.gc("asset_remove", {"app": app, "name": "zh-patch"}, dev=img),
+       {"id": app, "name": "zh-patch", "removed": False, "files": 0, "bytes": 0})
+    eq(lib.sha256_file(img), before, "idempotent asset_remove wrote nothing")
+
+    # 6. asset_add from device/inbox/ (.gzla stays in inbox).
+    inbox_name = f"{app}-assets-zh-patch.gzla"
+    lib.debugfs(img, ["mkdir /device/inbox"], write=True)
+    put_file(img, f"/device/inbox/{inbox_name}", zh_gzla, 0o600)
+    r_inb = lib.gc("asset_add", {
+        "app": app,
+        "asset": {"name": "zh-patch", "mount": "patches/zh", "size": len(zh_gzla),
+                  "sha256": sha(zh_gzla), "inbox": inbox_name},
+    }, dev=img)
+    eq(r_inb["replaced"], False)
+    eq(lib.cat(img, f"/device/inbox/{inbox_name}"), zh_gzla, "inbox gzla stays")
+    lib.fsck(img)
+
+    # 7. asset_remove on root-mounted hd-pack (mount=""): prunes hd/, keeps pkg_dir & code files.
+    r_rm_hd = lib.gc("asset_remove", {"app": app, "name": "hd-pack"}, dev=img)
+    eq((r_rm_hd["removed"], r_rm_hd["files"]), (True, 3))
+    tree_hd = lib.ls_tree(img, f"{APPS}/{app}")
+    check("hd" not in tree_hd and "hd_flag.txt" not in tree_hd)
+    check("manifest.json" in tree_hd and "CHECKSUMS" in tree_hd and "port.sh" in tree_hd)
+    check("patches/zh/sub/ui.dat" in tree_hd and "base/core.bin" in tree_hd)
+    lib.fsck(img)
+
+    # 8. Also works cleanly on a service package under device/packages/services/<id>/.
+    svc = "io.gizlet.svc-opt"
+    svc_dlc = asset_pack(svc, "models", "models", files=[dict(name="m.bin", data=b"M" * 4096)])
+    p_svc_dlc = write_pkg("svc-models.gzla", svc_dlc)
+    svc_mf = {
+        "schema": 5, "kind": "service", "id": svc, "name": "Opt Service", "version": "1.0.0",
+        "tier": "lite", "target": "aarch64-unknown-linux-gnu", "entry": "bin/svc",
+        "assets": [{"name": "models", "kind": "dir", "mount": "models",
+                    "download": True, "required": False,
+                    "size": len(svc_dlc), "sha256": sha(svc_dlc)}],
+    }
+    svc_mf_b = json.dumps(svc_mf).encode()
+    svc_sums = f"{sha(svc_mf_b)}  manifest.json\n{sha(b'svc')}  bin/svc\n".encode()
+    lib.debugfs(img, [
+        "mkdir /device/packages/services",
+        f"mkdir /device/packages/services/{svc}",
+        f"mkdir /device/packages/services/{svc}/bin",
+    ], write=True)
+    put_file(img, f"/device/packages/services/{svc}/manifest.json", svc_mf_b, 0o644)
+    put_file(img, f"/device/packages/services/{svc}/bin/svc", b"svc", 0o755)
+    put_file(img, f"/device/packages/services/{svc}/CHECKSUMS", svc_sums, 0o644)
+    r_svc_add = lib.gc("asset_add", {
+        "app": svc,
+        "asset": {"name": "models", "mount": "models", "size": len(svc_dlc),
+                  "sha256": sha(svc_dlc), "src": p_svc_dlc},
+    }, dev=img)
+    eq((r_svc_add["id"], r_svc_add["name"], r_svc_add["replaced"]), (svc, "models", False))
+    svc_info = [p for p in lib.gc("info", dev=img)["packages"] if p["id"] == svc][0]
+    eq(svc_info["installed_assets"], ["models"])
+    eq(lib.gc("asset_remove", {"app": svc, "name": "models"}, dev=img)["removed"], True)
+    svc_info2 = [p for p in lib.gc("info", dev=img)["packages"] if p["id"] == svc][0]
+    eq(svc_info2["installed_assets"], [])
+    lib.fsck(img)
+
+    # 9. Rejections leave card byte-identical.
+    before = lib.sha256_file(img)
+    lib.gc("asset_add", {"app": "io.gizlet.missing", "asset": {
+        "name": "zh-patch", "mount": "patches/zh", "size": len(zh_gzla),
+        "sha256": sha(zh_gzla), "src": p_zh}}, dev=img, ok="not_found")
+    lib.gc("asset_remove", {"app": "io.gizlet.missing", "name": "zh-patch"}, dev=img, ok="not_found")
+    lib.gc("asset_add", {"app": app, "asset": {
+        "name": "nosuch", "mount": "", "size": len(zh_gzla),
+        "sha256": sha(zh_gzla), "src": p_zh}}, dev=img, ok="not_found")
+    lib.gc("asset_remove", {"app": app, "name": "nosuch"}, dev=img, ok="not_found")
+    # download=false slot rejected in asset_add.
+    lib.gc("asset_add", {"app": app, "asset": {
+        "name": "gamedata", "mount": "", "size": len(zh_gzla),
+        "sha256": sha(zh_gzla), "src": p_zh}}, dev=img, ok="invalid")
+    # Wrong mount vs manifest.
+    lib.gc("asset_add", {"app": app, "asset": {
+        "name": "zh-patch", "mount": "wrong/dir", "size": len(zh_gzla),
+        "sha256": sha(zh_gzla), "src": p_zh}}, dev=img, ok="invalid")
+    # Wrong size/sha256 vs installed manifest -> checksum (mismatched version blocked!).
+    other_zh = asset_pack(app, "zh-patch", "patches/zh", files=[dict(name="x", data=b"v2")])
+    p_other_zh = write_pkg("s5ops-zh-v2.gzla", other_zh)
+    lib.gc("asset_add", {"app": app, "asset": {
+        "name": "zh-patch", "mount": "patches/zh", "size": len(other_zh),
+        "sha256": sha(other_zh), "src": p_other_zh}}, dev=img, ok="checksum")
+    # Both src and path specified -> invalid.
+    lib.gc("asset_add", {"app": app, "asset": {
+        "name": "zh-patch", "mount": "patches/zh", "size": len(zh_gzla),
+        "sha256": sha(zh_gzla), "src": p_zh, "path": p_zh}}, dev=img, ok="invalid")
+    eq(lib.sha256_file(img), before, "all asset_add/remove rejections left card untouched")
+
+    # 10. Tampered .CHECKSUMS trying to point at code file port.sh is refused by asset_remove!
+    bad_sums = f"{sha(b'x')}  asset.json\n{sha(b'y')}  port.sh\n".encode()
+    lib.gc("asset_add", {"app": app, "asset": {
+        "name": "hd-pack", "mount": "", "size": len(root_dlc),
+        "sha256": sha(root_dlc), "src": p_root_dlc}}, dev=img)
+    lib.debugfs(img, [f"rm /{APPS}/{app}/.gizlet/assets/hd-pack.CHECKSUMS"], write=True)
+    put_file(img, f"/{APPS}/{app}/.gizlet/assets/hd-pack.CHECKSUMS", bad_sums, 0o644)
+    lib.gc("asset_remove", {"app": app, "name": "hd-pack"}, dev=img, ok="invalid")
+    check("port.sh" in lib.ls_tree(img, f"{APPS}/{app}"), "port.sh protected from tampered CHECKSUMS")
+
+    # 11. Local sideloaded app (origin: None) with mount="" gamedata: asset_add/remove leaves origins.json untouched.
+    loc_app = "io.gizlet.s5-local"
+    loc_dlc = asset_pack(loc_app, "dlc", "dlc", files=[dict(name="d.bin", data=b"D" * 1024)])
+    p_loc_dlc = write_pkg("s5ops-loc-dlc.gzla", loc_dlc)
+    loc_code = schema5_code_pkg(loc_app, "1.0.0", [
+        {"name": "gamedata", "kind": "dir", "mount": "", "download": False, "required": True},
+        {"name": "dlc", "kind": "dir", "mount": "dlc", "download": True, "required": False,
+         "size": len(loc_dlc), "sha256": sha(loc_dlc)},
+    ])
+    p_loc_code = write_pkg("s5ops-loc.gzl", loc_code)
+    lib.gc("install", {"app": loc_app, "src": p_loc_code, "size": len(loc_code),
+                       "sha256": sha(loc_code), "origin": None}, dev=img)
+    origins_before = lib.cat(img, "/device/store/origins.json")
+    lib.gc("asset_add", {"app": loc_app, "asset": {
+        "name": "dlc", "mount": "dlc", "size": len(loc_dlc), "sha256": sha(loc_dlc), "src": p_loc_dlc
+    }}, dev=img)
+    eq(lib.cat(img, "/device/store/origins.json"), origins_before, "local asset_add leaves origins unchanged")
+    lib.gc("asset_remove", {"app": loc_app, "name": "dlc"}, dev=img)
+    eq(lib.cat(img, "/device/store/origins.json"), origins_before, "local asset_remove leaves origins unchanged")
+
+    # 12. Collision on asset_add (against code file and against download=false mount) leaves card clean.
+    col_app = "io.gizlet.s5-col"
+    col_dlc = asset_pack(col_app, "bad1", "", files=[dict(name="port.sh", data=b"hijack")])
+    p_col_dlc = write_pkg("s5ops-col1.gzla", col_dlc)
+    col_dlc2 = asset_pack(col_app, "bad2", "", files=[dict(name="gamedata/x.bin", data=b"x")])
+    p_col_dlc2 = write_pkg("s5ops-col2.gzla", col_dlc2)
+    col_code = schema5_code_pkg(col_app, "1.0.0", [
+        {"name": "gamedata", "kind": "dir", "mount": "gamedata", "download": False, "required": True},
+        {"name": "bad1", "kind": "dir", "mount": "", "download": True, "required": False,
+         "size": len(col_dlc), "sha256": sha(col_dlc)},
+        {"name": "bad2", "kind": "dir", "mount": "", "download": True, "required": False,
+         "size": len(col_dlc2), "sha256": sha(col_dlc2)},
+    ])
+    p_col_code = write_pkg("s5ops-col.gzl", col_code)
+    lib.gc("install", {"app": col_app, "src": p_col_code, "size": len(col_code),
+                       "sha256": sha(col_code)}, dev=img)
+    before_col = lib.sha256_file(img)
+    lib.gc("asset_add", {"app": col_app, "asset": {
+        "name": "bad1", "mount": "", "size": len(col_dlc), "sha256": sha(col_dlc), "src": p_col_dlc
+    }}, dev=img, ok="invalid")
+    lib.gc("asset_add", {"app": col_app, "asset": {
+        "name": "bad2", "mount": "", "size": len(col_dlc2), "sha256": sha(col_dlc2), "src": p_col_dlc2
+    }}, dev=img, ok="invalid")
+    eq(lib.sha256_file(img), before_col, "colliding asset_add wrote nothing")
+    lib.fsck(img)
+
+
+@test
+def test_schema5_rejections():
+    """Schema 5 manifest, slot overlap, unhosted collision, missing required hosted,
+    and runner/native entry rejections: all leave the card byte-identical."""
+    img = base_image("s5rj.img", size=32 * MiB)
+    app = "io.test.s5rej"
+    before = lib.sha256_file(img)
+
+    gzla = asset_pack(app, "common", "assets", files=[dict(name="a.bin", data=b"a")])
+    p_gzla = write_pkg("s5rj-common.gzla", gzla)
+    common_slot = {"name": "common", "kind": "dir", "mount": "assets",
+                   "download": True, "required": True, "size": len(gzla), "sha256": sha(gzla)}
+    common_req = {"name": "common", "mount": "assets", "size": len(gzla),
+                  "sha256": sha(gzla), "src": p_gzla}
+
+    def rej(label, pkg_bytes, assets=None, expect="invalid"):
+        pc = write_pkg("s5rj.gzl", pkg_bytes)
+        args = {"app": app, "src": pc, "size": len(pkg_bytes), "sha256": sha(pkg_bytes)}
+        if assets is not None:
+            args["assets"] = assets
+        lib.gc("install", args, dev=img, ok=expect)
+        eq(lib.sha256_file(img), before, f"{label}: modified card")
+
+    # Runtime cannot be schema 5.
+    rej("runtime schema 5", package(app, "1.0.0", files=[dict(name="r.sqfs", data=b"hsqs")],
+                                    schema=5, kind="runtime", rootfs="r.sqfs", entry=None,
+                                    assets=[{"name": "d", "download": False}]))
+    # Empty assets & > 8 assets.
+    rej("schema 5 empty assets", schema5_code_pkg(app, "1.0.0", []))
+    rej("schema 5 >8 assets", schema5_code_pkg(app, "1.0.0", [
+        {"name": f"s{i}", "mount": f"m{i}", "download": False} for i in range(9)
+    ]))
+    # kind="file" requires non-empty mount and download=false; invalid kind rejected.
+    rej("file empty mount", schema5_code_pkg(app, "1.0.0", [
+        {"name": "rom", "kind": "file", "mount": "", "download": False}
+    ]))
+    rej("file with download=true", schema5_code_pkg(app, "1.0.0", [
+        {"name": "rom", "kind": "file", "mount": "rom/game.gba",
+         "download": True, "required": False, "size": len(gzla), "sha256": sha(gzla)}
+    ]))
+    rej("file with default download=true", schema5_code_pkg(app, "1.0.0", [
+        {"name": "rom", "kind": "file", "mount": "rom/game.gba",
+         "required": False, "size": len(gzla), "sha256": sha(gzla)}
+    ]))
+    rej("invalid kind", schema5_code_pkg(app, "1.0.0", [
+        {"name": "rom", "kind": "symlink", "mount": "a", "download": False}
+    ]))
+    # download=false forbids size/sha256; download=true requires valid size/sha256.
+    rej("download=false with size", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d", "download": False, "size": 100}
+    ]))
+    rej("download=false with sha256", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d", "download": False, "sha256": "a" * 64}
+    ]))
+    rej("download=true missing size", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d", "download": True, "required": False, "sha256": "a" * 64}
+    ]))
+    rej("download=true size=0", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d", "download": True, "required": False, "size": 0, "sha256": "a" * 64}
+    ]))
+    # Asset name with "..".
+    rej("asset name with ..", schema5_code_pkg(app, "1.0.0", [
+        {"name": "a..b", "download": False}
+    ]))
+    # detect > 4 rules or non-object rule.
+    rej("detect > 4 rules", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d", "download": False, "detect": [{} for _ in range(5)]}
+    ]))
+    rej("detect non-object", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d", "download": False, "detect": ["bad"]}
+    ]))
+    # Overlapping locally mountable slots.
+    rej("overlap two download=false", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d1", "mount": "data", "download": False},
+        {"name": "d2", "mount": "data/sub", "download": False},
+    ]))
+    rej("overlap root + sub local", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d1", "mount": "", "download": False},
+        {"name": "d2", "mount": "rom/a.gba", "kind": "file", "download": False},
+    ]))
+    rej("overlap download=false and hosted with detect", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d1", "mount": "assets", "download": False},
+        dict(common_slot, mount="assets/sub", detect=[{"files": ["a.bin"]}]),
+    ]))
+    # Missing required hosted asset in install request.
+    rej("missing required hosted", schema5_code_pkg(app, "1.0.0", [common_slot]), assets=[])
+    # Supplying .gzla for download=false slot.
+    rej("supplying gzla for download=false", schema5_code_pkg(app, "1.0.0", [
+        {"name": "common", "mount": "assets", "download": False},
+    ]), assets=[common_req])
+    # Native app (no runner) cannot omit entry even if matching download=false slot.
+    rej("native entry absent", schema5_code_pkg(app, "1.0.0", [
+        {"name": "rom", "kind": "file", "mount": "rom/game.gba", "download": False},
+    ], files=[dict(name="readme.txt", data=b"x")], entry="rom/game.gba"))
+    # Runner app entry pointing at dir mount itself (not under mount/) or omitted optional hosted DLC.
+    rej("runner entry equals dir mount", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d", "kind": "dir", "mount": "data", "download": False},
+    ], files=[dict(name="readme.txt", data=b"x")], entry="data", runner="io.test.rt"))
+    rej("runner entry in omitted optional hosted DLC", schema5_code_pkg(app, "1.0.0", [
+        dict(common_slot, required=False),
+    ], files=[dict(name="readme.txt", data=b"x")], entry="assets/a.bin", runner="io.test.rt"))
+    # Code .gzl colliding with download=false file or dir mount.
+    rej("code file collides with local file mount", schema5_code_pkg(app, "1.0.0", [
+        {"name": "rom", "kind": "file", "mount": "rom/game.gba", "download": False},
+    ], files=[dict(name="port.sh", data=b"x", mode=0o100755),
+              dict(name="rom/game.gba", data=b"collision")]))
+    rej("code file collides with local dir mount", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d", "kind": "dir", "mount": "data", "download": False},
+    ], files=[dict(name="port.sh", data=b"x", mode=0o100755),
+              dict(name="data/inside.bin", data=b"collision")]))
+    # .gizlet/ in Schema 5 code .gzl.
+    rej(".gizlet in schema 5 code", schema5_code_pkg(app, "1.0.0", [
+        {"name": "d", "download": False},
+    ], files=[dict(name="port.sh", data=b"x", mode=0o100755),
+              dict(name=".gizlet/x", data=b"x")]))
+    lib.fsck(img)
+
+
+@test
+def test_crash_schema5_asset_ops():
+    """Crash-anywhere test for asset_add (fresh & replace) and asset_remove:
+    cut before EVERY SINGLE write, e2fsck -p repairs without asking, e2fsck -fn is
+    clean, base app is always intact, and retrying completes cleanly."""
+    app = "io.test.cr5"
+    base_gzla = asset_pack(app, "base", "base", files=[dict(name="keep.bin", data=b"K" * 4096)])
+    p_base = write_pkg("cr5-base.gzla", base_gzla)
+    dlc_gzla = asset_pack(app, "zh-patch", "patches/zh", files=[
+        dict(name="sub/f1.dat", data=b"1" * 8192),
+        dict(name="sub/f2.dat", data=b"2" * 6000),
+    ])
+    p_dlc = write_pkg("cr5-zh.gzla", dlc_gzla)
+    slots = [
+        {"name": "gamedata", "kind": "dir", "mount": "", "download": False, "required": True},
+        {"name": "base", "kind": "dir", "mount": "base", "download": True, "required": True,
+         "size": len(base_gzla), "sha256": sha(base_gzla)},
+        {"name": "zh-patch", "kind": "dir", "mount": "patches/zh", "download": True, "required": False,
+         "size": len(dlc_gzla), "sha256": sha(dlc_gzla)},
+    ]
+    code = schema5_code_pkg(app, "1.0.0", slots, runner="github.com/gizlet/runtime-pm")
+    p_code = write_pkg("cr5-code.gzl", code)
+
+    img0 = base_image("cr5-base.img", size=32 * MiB)
+    lib.gc("install", {
+        "app": app, "src": p_code, "size": len(code), "sha256": sha(code),
+        "origin": ORIGIN,
+        "assets": [{"name": "base", "mount": "base", "size": len(base_gzla),
+                    "sha256": sha(base_gzla), "src": p_base}],
+    }, dev=img0)
+    lib.fsck(img0)
+
+    req_add = {
+        "app": app,
+        "asset": {"name": "zh-patch", "mount": "patches/zh", "size": len(dlc_gzla),
+                  "sha256": sha(dlc_gzla), "src": p_dlc},
+    }
+    req_rm = {"app": app, "name": "zh-patch"}
+
+    def verify_base_intact(img):
+        eq(lib.cat(img, f"/{APPS}/{app}/base/keep.bin"), b"K" * 4096, "base asset intact")
+        eq(lib.cat(img, f"/{APPS}/{app}/port.sh"), b"#!/bin/sh\necho 1.0.0\n", "code intact")
+
+    def verify_added_complete(img):
+        lib.fsck(img)
+        verify_base_intact(img)
+        eq(lib.cat(img, f"/{APPS}/{app}/patches/zh/sub/f1.dat"), b"1" * 8192)
+        eq(lib.cat(img, f"/{APPS}/{app}/patches/zh/sub/f2.dat"), b"2" * 6000)
+        info = lib.gc("info", dev=img)
+        p = [x for x in info["packages"] if x["id"] == app][0]
+        eq(p["installed_assets"], ["base", "zh-patch"])
+        eq([a["name"] for a in info["origins"][app]["assets"]], ["base", "zh-patch"])
+
+    def verify_removed_complete(img):
+        lib.fsck(img)
+        verify_base_intact(img)
+        tree = lib.ls_tree(img, f"{APPS}/{app}")
+        check("patches" not in tree and ".gizlet/assets/zh-patch.CHECKSUMS" not in tree)
+        check(".gizlet/assets/.adding-zh-patch.CHECKSUMS" not in tree)
+        info = lib.gc("info", dev=img)
+        p = [x for x in info["packages"] if x["id"] == app][0]
+        eq(p["installed_assets"], ["base"])
+        eq([a["name"] for a in info["origins"][app]["assets"]], ["base"])
+
+    def crash_loop(src_img, op, req_args, tag, check_retry_add=False, check_retry_rm=False):
+        step = int(os.environ.get("GC_TEST_CRASH_STEP", "1"))
+        cut_img = lib.path(f"{tag}-cut.img")
+        retry_img = lib.path(f"{tag}-retry.img")
+        n = 0
+        while n < 1000:
+            shutil.copyfile(src_img, cut_img)
+            env = dict(os.environ, GIZLET_CARD_TEST_CRASH_AFTER=str(n))
+            p = subprocess.run([lib.BIN, "--device", cut_img, op, json.dumps(req_args)],
+                               capture_output=True, env=env)
+            if p.returncode == 0:
+                return n
+            eq(p.returncode, 99, f"{tag} cut {n}: {p.stdout!r} {p.stderr!r}")
+            rc, out = lib.fsck_preen(cut_img)
+            check(rc in (0, 1), f"{tag} cut {n}: e2fsck -p exited {rc}:\n{out}")
+            lib.fsck(cut_img)
+            verify_base_intact(cut_img)
+            if check_retry_add:
+                shutil.copyfile(cut_img, retry_img)
+                lib.gc("asset_add", req_add, dev=retry_img)
+                verify_added_complete(retry_img)
+            if check_retry_rm:
+                shutil.copyfile(cut_img, retry_img)
+                lib.gc("asset_remove", req_rm, dev=retry_img)
+                verify_removed_complete(retry_img)
+            n += step
+        raise Failure(f"{tag}: never finished")
+
+    # 1. Crash-anywhere on fresh asset_add: verify both retrying asset_add AND rolling back via asset_remove.
+    n_add = crash_loop(img0, "asset_add", req_add, "cr5-add",
+                       check_retry_add=True, check_retry_rm=True)
+
+    # Prepare fully-added image for replace & remove crash tests.
+    img1 = lib.path("cr5-added.img")
+    shutil.copyfile(img0, img1)
+    lib.gc("asset_add", req_add, dev=img1)
+    verify_added_complete(img1)
+
+    # 2. Crash-anywhere on replacing/repairing an existing asset (with 1 tampered file).
+    img1_tampered = lib.path("cr5-tampered.img")
+    shutil.copyfile(img1, img1_tampered)
+    lib.debugfs(img1_tampered, [f"rm /{APPS}/{app}/patches/zh/sub/f1.dat"], write=True)
+    put_file(img1_tampered, f"/{APPS}/{app}/patches/zh/sub/f1.dat", b"BAD", 0o644)
+    n_rep = crash_loop(img1_tampered, "asset_add", req_add, "cr5-rep",
+                       check_retry_add=True, check_retry_rm=True)
+
+    # 3. Crash-anywhere on asset_remove: verify retrying asset_remove always finishes cleanly.
+    n_rm = crash_loop(img1, "asset_remove", req_rm, "cr5-rm",
+                      check_retry_add=False, check_retry_rm=True)
+    return f"add {n_add} writes; replace {n_rep} writes; remove {n_rm} writes"
 
 
 if __name__ == "__main__":
