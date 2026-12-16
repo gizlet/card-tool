@@ -1256,6 +1256,728 @@ def test_crash_uninstall():
             f"app gone with its origin left {counts.get('stale', 0)}")
 
 
+# ---- Schema 4 split asset packages (.gzl + .gzla) ----
+
+def asset_pack(app, name, mount="", files=None, meta=None, sums=None,
+               extra_entries=(), eocd=None):
+    """A .gzla companion asset archive with asset.json and CHECKSUMS."""
+    fs = list(files if files is not None else [
+        dict(name="data.bin", data=b"asset-data-" + name.encode() * 100, mode=0o100644),
+    ])
+    if meta is None:
+        m = {"schema": 1, "id": app, "name": name}
+        if mount:
+            m["mount"] = mount
+        meta_bytes = json.dumps(m).encode()
+    else:
+        meta_bytes = meta if isinstance(meta, bytes) else json.dumps(meta).encode()
+    if meta_bytes is not None:
+        fs.append(dict(name="asset.json", data=meta_bytes))
+    if sums is None:
+        sums = "".join(
+            f"{sha(f.get('data', b''))}  "
+            f"{f['name'] if isinstance(f['name'], str) else f['name'].decode(errors='replace')}\n"
+            for f in fs if is_file(f)
+        )
+    if sums is not False:
+        fs.append(dict(name="CHECKSUMS", data=sums if isinstance(sums, bytes) else sums.encode()))
+    return zip_bytes(fs + list(extra_entries), eocd)
+
+
+def split_code_pkg(app, version, assets_meta, files=None, entry="bin/run", **mfargs):
+    """A Schema 4 code .gzl referencing assets_meta."""
+    fs = list(files if files is not None else [
+        dict(name="bin/", mode=0o040755),
+        dict(name="bin/run", data=b"#!/bin/sh\necho " + version.encode() + b"\n", mode=0o100755),
+    ])
+    return package(app, version, files=fs, schema=4, kind="app", entry=entry,
+                   assets=assets_meta, **mfargs)
+
+
+def stat_inode(img, path):
+    """Returns (inode_number, links_count, raw_stat_text) from debugfs stat."""
+    out = lib.debugfs(img, [f'stat "{path}"'])
+    m_ino = re.search(r"Inode:\s*(\d+)", out)
+    m_links = re.search(r"Links:\s*(\d+)", out)
+    check(m_ino and m_links, f"stat failed for {path}:\n{out}")
+    return int(m_ino.group(1)), int(m_links.group(1)), out
+
+
+def zip_member(data, name):
+    import io
+    import zipfile
+    return zipfile.ZipFile(io.BytesIO(data)).read(name)
+
+
+@test
+def test_schema4_split_install_and_reuse():
+    """Fresh Schema 4 install (.gzl + .gzla), zero-block hard-link reuse update,
+    runner entry inside .gzla, inbox .gzla source, local reuse, and downgrade."""
+    img = base_image("s4.img", size=64 * MiB)
+    app = "io.test.sky"
+    big_blob = bytes((i * 37 + 13) & 0xFF for i in range(400000))
+    common_files = [
+        dict(name="music/", mode=0o040755),
+        dict(name="game.pak", data=big_blob, mode=0o100644),
+        dict(name="music/theme.ogg", data=b"OggS" + b"m" * 20000, mode=0o100600),
+        dict(name="tools/helper.sh", data=b"#!/bin/sh\necho hi\n", mode=0o100755),
+        dict(name="unicode/你好.txt", data="素材".encode(), method=0),
+    ]
+    common_gzla = asset_pack(app, "common", "assets", files=common_files)
+    p_common = write_pkg("sky-assets-common.gzla", common_gzla)
+
+    root_files_v1 = [dict(name="shared.dat", data=b"root-v1" * 500)]
+    root_gzla_v1 = asset_pack(app, "root-pack", "", files=root_files_v1)
+    p_root_v1 = write_pkg("sky-assets-root-v1.gzla", root_gzla_v1)
+
+    hd_files_v1 = [dict(name="textures/hero_4k.dds", data=b"DDS " + b"h" * 8000)]
+    hd_gzla_v1 = asset_pack(app, "hd", "assets/hd", files=hd_files_v1)
+    p_hd_v1 = write_pkg("sky-assets-hd-v1.gzla", hd_gzla_v1)
+
+    mf_assets_v1 = [
+        {"name": "common", "mount": "assets", "size": len(common_gzla), "sha256": sha(common_gzla)},
+        {"name": "hd", "mount": "assets/hd", "size": len(hd_gzla_v1), "sha256": sha(hd_gzla_v1)},
+        {"name": "root-pack", "size": len(root_gzla_v1), "sha256": sha(root_gzla_v1)},
+    ]
+    code_v1 = split_code_pkg(app, "1.0.0", mf_assets_v1, platform="native")
+    p_code_v1 = write_pkg("sky-1.0.0.gzl", code_v1)
+
+    origin_v1 = {"repo": "gizlet.io/alice/sky", "repository_id": 1001, "channel": "stable"}
+    req_v1 = {
+        "app": app, "src": p_code_v1, "size": len(code_v1), "sha256": sha(code_v1),
+        "origin": origin_v1, "favorite": True,
+        "assets": [
+            {"name": "common", "mount": "assets", "size": len(common_gzla),
+             "sha256": sha(common_gzla).upper(), "src": p_common},
+            {"name": "hd", "mount": "assets/hd", "size": len(hd_gzla_v1),
+             "sha256": sha(hd_gzla_v1), "src": p_hd_v1},
+            {"name": "root-pack", "size": len(root_gzla_v1),
+             "sha256": sha(root_gzla_v1), "src": p_root_v1},
+        ],
+    }
+    r1 = lib.gc("install", req_v1, dev=img)
+    eq((r1["id"], r1["version"], r1["replaced"], r1["starred"]), (app, "1.0.0", None, True))
+    lib.fsck(img)
+
+    # Verify installed layout: mounted files present (including nested assets + assets/hd and root ""),
+    # no asset.json/CHECKSUMS in mount dirs, .gizlet/assets/<name>.CHECKSUMS archived with mode 0644.
+    tree = lib.ls_tree(img, f"{APPS}/{app}")
+    check("assets/game.pak" in tree, "mounted game.pak")
+    check("assets/music/theme.ogg" in tree, "mounted music/theme.ogg")
+    check("assets/tools/helper.sh" in tree, "mounted executable")
+    check("assets/unicode/你好.txt" in tree, "mounted unicode")
+    check("assets/hd/textures/hero_4k.dds" in tree, "nested mount assets/hd")
+    check("shared.dat" in tree, "root-mounted file")
+    check("assets/asset.json" not in tree and "assets/CHECKSUMS" not in tree,
+          "no asset.json or CHECKSUMS in mount dir")
+    check("assets/hd/asset.json" not in tree and "assets/hd/CHECKSUMS" not in tree,
+          "no asset.json or CHECKSUMS in nested mount dir")
+    check("asset.json" not in tree, "no asset.json in app root")
+    eq(oct(tree["assets/tools/helper.sh"][0]), oct(0o100755), "asset exec mode")
+    eq(oct(tree["assets/music/theme.ogg"][0]), oct(0o100644), "asset non-exec mode")
+    eq(oct(tree[".gizlet/assets/common.CHECKSUMS"][0]), oct(0o100644), "archived CHECKSUMS mode")
+    eq(oct(tree[".gizlet/assets/hd.CHECKSUMS"][0]), oct(0o100644), "nested hd CHECKSUMS mode")
+    eq(oct(tree[".gizlet/assets/root-pack.CHECKSUMS"][0]), oct(0o100644), "root CHECKSUMS mode")
+    eq(lib.cat(img, f"/{APPS}/{app}/.gizlet/assets/common.CHECKSUMS"),
+       zip_member(common_gzla, "CHECKSUMS"), "common.CHECKSUMS verbatim")
+    eq(lib.cat(img, f"/{APPS}/{app}/CHECKSUMS"),
+       zip_member(code_v1, "CHECKSUMS"), "root CHECKSUMS is code package's")
+    eq(lib.cat(img, f"/{APPS}/{app}/assets/game.pak"), big_blob, "game.pak bytes")
+    eq(lib.cat(img, f"/{APPS}/{app}/assets/hd/textures/hero_4k.dds"), b"DDS " + b"h" * 8000, "hd bytes")
+
+    # Verify origins.json & info output.
+    origins = json.loads(lib.cat(img, "/device/store/origins.json"))
+    eq(origins[app]["assets"], [
+        {"name": "common", "mount": "assets", "size": len(common_gzla), "sha256": sha(common_gzla)},
+        {"name": "hd", "mount": "assets/hd", "size": len(hd_gzla_v1), "sha256": sha(hd_gzla_v1)},
+        {"name": "root-pack", "mount": "", "size": len(root_gzla_v1), "sha256": sha(root_gzla_v1)},
+    ], "origins.json assets")
+    info1 = lib.gc("info", dev=img)
+    pinfo = [p for p in info1["packages"] if p["id"] == app][0]
+    eq(pinfo["manifest"]["schema"], 4, "info schema 4")
+    eq(pinfo["bytes"], r1["bytes"], "info bytes matches install result")
+    eq(info1["origins"][app]["assets"], origins[app]["assets"], "info origins assets")
+
+    # Record inode numbers and link counts of common + nested hd asset files before reuse update.
+    inodes_before = {}
+    for rel in ("assets/game.pak", "assets/music/theme.ogg", "assets/tools/helper.sh",
+                "assets/unicode/你好.txt", "assets/hd/textures/hero_4k.dds"):
+        ino_num, links, _ = stat_inode(img, f"/{APPS}/{app}/{rel}")
+        eq(links, 1, f"{rel} links before")
+        inodes_before[rel] = ino_num
+
+    # Update to v1.1.0 in serve mode: reuse `common` & nested `hd` (no src/inbox!), replace `root-pack`.
+    root_files_v2 = [dict(name="shared_v2.dat", data=b"root-v2" * 600)]
+    root_gzla_v2 = asset_pack(app, "root-pack", "", files=root_files_v2)
+    p_root_v2 = write_pkg("sky-assets-root-v2.gzla", root_gzla_v2)
+    mf_assets_v2 = [
+        {"name": "common", "mount": "assets", "size": len(common_gzla), "sha256": sha(common_gzla)},
+        {"name": "hd", "mount": "assets/hd", "size": len(hd_gzla_v1), "sha256": sha(hd_gzla_v1)},
+        {"name": "root-pack", "mount": "", "size": len(root_gzla_v2), "sha256": sha(root_gzla_v2)},
+    ]
+    code_v2 = split_code_pkg(app, "1.1.0", mf_assets_v2, platform="native")
+    p_code_v2 = write_pkg("sky-1.1.0.gzl", code_v2)
+
+    s = lib.Serve(img)
+    r2, progress = s.request("install", app=app, src=p_code_v2, size=len(code_v2),
+                             sha256=sha(code_v2), origin=dict(origin_v1, channel="dev"),
+                             assets=[
+                                 {"name": "common", "mount": "assets", "size": len(common_gzla),
+                                  "sha256": sha(common_gzla), "reuse": True},
+                                 {"name": "hd", "mount": "assets/hd", "size": len(hd_gzla_v1),
+                                  "sha256": sha(hd_gzla_v1), "reuse": True},
+                                 {"name": "root-pack", "mount": "", "size": len(root_gzla_v2),
+                                  "sha256": sha(root_gzla_v2), "src": p_root_v2},
+                             ])
+    eq(s.finish(), 0, "serve exit")
+    eq((r2["id"], r2["version"], r2["replaced"]), (app, "1.1.0", "1.0.0"))
+    check(progress and all(p["done"] <= p["total"] for p in progress), "progress done <= total")
+    check(all(b["done"] >= a["done"] for a, b in zip(progress, progress[1:])), "progress monotonic")
+    lib.fsck(img)
+
+    # Every reused asset file MUST have the EXACT same inode number and Links == 1!
+    for rel, old_ino in inodes_before.items():
+        new_ino, links, _ = stat_inode(img, f"/{APPS}/{app}/{rel}")
+        eq(new_ino, old_ino, f"{rel} reused exact inode (zero block rewrite)")
+        eq(links, 1, f"{rel} links == 1 after .old removed")
+    eq(lib.cat(img, f"/{APPS}/{app}/assets/game.pak"), big_blob, "reused content intact")
+    tree2 = lib.ls_tree(img, f"{APPS}/{app}")
+    check("shared_v2.dat" in tree2 and "shared.dat" not in tree2, "root-pack replaced")
+    origins2 = json.loads(lib.cat(img, "/device/store/origins.json"))
+    eq(origins2[app]["version"], "1.1.0")
+    eq(origins2[app]["assets"][2]["sha256"], sha(root_gzla_v2))
+
+    # Update to v1.2.0: install .gzla from device/inbox/ AND test runner entry inside mounted .gzla.
+    script_gzla = asset_pack(app, "scripts", "scripts", files=[
+        dict(name="main.lua", data=b"print('hello from gzla')\n", mode=0o100644),
+    ])
+    inbox_gzla_name = f"{app}-assets-scripts.gzla"
+    lib.debugfs(img, ["mkdir /device/inbox"], write=True)
+    put_file(img, f"/device/inbox/{inbox_gzla_name}", script_gzla, 0o600)
+    mf_assets_v3 = [
+        {"name": "common", "mount": "assets", "size": len(common_gzla), "sha256": sha(common_gzla)},
+        {"name": "scripts", "mount": "scripts", "size": len(script_gzla), "sha256": sha(script_gzla)},
+    ]
+    code_v3 = split_code_pkg(app, "1.2.0", mf_assets_v3, files=[dict(name="readme.txt", data=b"hi")],
+                             entry="scripts/main.lua", runner="io.test.lua_runner")
+    p_code_v3 = write_pkg("sky-1.2.0.gzl", code_v3)
+    r3 = lib.gc("install", {
+        "app": app, "src": p_code_v3, "size": len(code_v3), "sha256": sha(code_v3),
+        "origin": origin_v1,
+        "assets": [
+            {"name": "common", "mount": "assets", "size": len(common_gzla),
+             "sha256": sha(common_gzla), "reuse": True},
+            {"name": "scripts", "mount": "scripts", "size": len(script_gzla),
+             "sha256": sha(script_gzla), "inbox": inbox_gzla_name},
+        ],
+    }, dev=img)
+    eq((r3["version"], r3["replaced"]), ("1.2.0", "1.1.0"))
+    lib.fsck(img)
+    # Runner entry unpacked from .gzla got executable mode 0755; inbox .gzla stays in inbox.
+    eq(oct(lib.ls_tree(img, f"{APPS}/{app}")["scripts/main.lua"][0]), oct(0o100755), "runner entry exec")
+    eq(lib.cat(img, f"/device/inbox/{inbox_gzla_name}"), script_gzla, "inbox .gzla stays")
+    # Reused common STILL has the original inode from v1.0.0!
+    eq(stat_inode(img, f"/{APPS}/{app}/assets/game.pak")[:2], (inodes_before["assets/game.pak"], 1))
+
+    # Local install (origin: null) -> reuse: true update still works via manifest.json.
+    code_v4 = split_code_pkg(app, "1.3.0", [mf_assets_v3[0]], platform="native")
+    p_code_v4 = write_pkg("sky-1.3.0.gzl", code_v4)
+    lib.gc("install", {
+        "app": app, "src": p_code_v4, "size": len(code_v4), "sha256": sha(code_v4),
+        "origin": None,
+        "assets": [{"name": "common", "mount": "assets", "size": len(common_gzla),
+                    "sha256": sha(common_gzla), "reuse": True}],
+    }, dev=img)
+    check(app not in json.loads(lib.cat(img, "/device/store/origins.json")), "local drops origin")
+    eq(stat_inode(img, f"/{APPS}/{app}/assets/game.pak")[:2], (inodes_before["assets/game.pak"], 1))
+
+    # Replace Schema 4 with Schema 3 single-package: origins.json omits "assets".
+    single_v5 = package(app, "2.0.0", schema=3, kind="app")
+    p_single_v5 = write_pkg("sky-2.0.0.gzl", single_v5)
+    lib.gc("install", {"app": app, "src": p_single_v5, "size": len(single_v5),
+                       "sha256": sha(single_v5), "origin": origin_v1}, dev=img)
+    origins5 = json.loads(lib.cat(img, "/device/store/origins.json"))
+    check("assets" not in origins5[app], "single-package origin omits assets")
+
+    # Re-install Schema 4 and uninstall cleanly.
+    lib.gc("install", req_v1, dev=img)
+    eq(lib.gc("uninstall", {"app": app}, dev=img), {"removed": True})
+    eq(lib.ls_tree(img, APPS), {}, "apps clean after uninstall")
+    lib.fsck(img)
+
+    # Zero-block-rewrite space proof: on a tight 12 MiB card with a 5 MiB asset,
+    # a non-reuse update fails with no_space, while reuse: true succeeds with zero new data blocks!
+    tight = base_image("s4tight.img", size=12 * MiB)
+    import random
+    rnd = random.Random(42)
+    five_mb = bytes(rnd.getrandbits(8) for _ in range(5 * MiB))
+    big_gzla = asset_pack(app, "common", "assets", files=[dict(name="huge.pak", data=five_mb, method=0)])
+    p_big_gzla = write_pkg("tight-common.gzla", big_gzla)
+    t_mf = [{"name": "common", "mount": "assets", "size": len(big_gzla), "sha256": sha(big_gzla)}]
+    t_v1 = split_code_pkg(app, "1.0.0", t_mf)
+    t_v2 = split_code_pkg(app, "1.1.0", t_mf)
+    pt1, pt2 = write_pkg("tight-1.gzl", t_v1), write_pkg("tight-2.gzl", t_v2)
+    lib.gc("install", {"app": app, "src": pt1, "size": len(t_v1), "sha256": sha(t_v1),
+                       "origin": origin_v1,
+                       "assets": [{"name": "common", "mount": "assets", "size": len(big_gzla),
+                                   "sha256": sha(big_gzla), "src": p_big_gzla}]}, dev=tight)
+    big_ino, _, _ = stat_inode(tight, f"/{APPS}/{app}/assets/huge.pak")
+    # Non-reuse update needs another 5 MiB -> no_space.
+    lib.gc("install", {"app": app, "src": pt2, "size": len(t_v2), "sha256": sha(t_v2),
+                       "origin": origin_v1,
+                       "assets": [{"name": "common", "mount": "assets", "size": len(big_gzla),
+                                   "sha256": sha(big_gzla), "src": p_big_gzla}]}, dev=tight, ok="no_space")
+    # Reuse update needs 0 data blocks for huge.pak -> succeeds!
+    r_tight = lib.gc("install", {"app": app, "src": pt2, "size": len(t_v2), "sha256": sha(t_v2),
+                                 "origin": origin_v1,
+                                 "assets": [{"name": "common", "mount": "assets", "size": len(big_gzla),
+                                             "sha256": sha(big_gzla), "reuse": True}]}, dev=tight)
+    eq(r_tight["version"], "1.1.0")
+    eq(stat_inode(tight, f"/{APPS}/{app}/assets/huge.pak")[:2], (big_ino, 1), "5 MiB file hard-linked")
+    lib.fsck(tight)
+
+
+@test
+def test_schema4_reuse_invalid_and_fallback():
+    """Tampering a single on-card asset file causes reuse: true to return reuse_invalid
+    without touching the card; providing a fallback src/inbox recovers cleanly."""
+    img = base_image("s4ri.img", size=48 * MiB)
+    app = "io.test.tamper"
+    gzla = asset_pack(app, "common", "assets", files=[
+        dict(name="level1.dat", data=b"L1" * 4096),
+        dict(name="sub/tex.png", data=b"PNG" * 2048),
+    ])
+    p_gzla = write_pkg("tamper-common.gzla", gzla)
+    mf_assets = [{"name": "common", "mount": "assets", "size": len(gzla), "sha256": sha(gzla)}]
+    v1 = split_code_pkg(app, "1.0.0", mf_assets)
+    p_v1 = write_pkg("tamper-1.0.0.gzl", v1)
+    v2 = split_code_pkg(app, "1.1.0", mf_assets)
+    p_v2 = write_pkg("tamper-1.1.0.gzl", v2)
+
+    # Reuse on an app that is not installed yet -> reuse_invalid, zero writes.
+    before = lib.sha256_file(img)
+    lib.gc("install", {
+        "app": app, "src": p_v2, "size": len(v2), "sha256": sha(v2), "origin": ORIGIN,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla),
+                    "sha256": sha(gzla), "reuse": True}],
+    }, dev=img, ok="reuse_invalid")
+    eq(lib.sha256_file(img), before, "not-installed reuse_invalid wrote nothing")
+
+    # Install v1 cleanly.
+    lib.gc("install", {
+        "app": app, "src": p_v1, "size": len(v1), "sha256": sha(v1), "origin": ORIGIN,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla),
+                    "sha256": sha(gzla), "src": p_gzla}],
+    }, dev=img)
+    lib.fsck(img)
+
+    # 1. Tamper a single byte in assets/sub/tex.png -> reuse_invalid, card untouched.
+    tampered = bytearray(b"PNG" * 2048)
+    tampered[100] ^= 0x01
+    lib.debugfs(img, [f"rm /{APPS}/{app}/assets/sub/tex.png"], write=True)
+    put_file(img, f"/{APPS}/{app}/assets/sub/tex.png", bytes(tampered), 0o644)
+    before = lib.sha256_file(img)
+    lib.gc("install", {
+        "app": app, "src": p_v2, "size": len(v2), "sha256": sha(v2), "origin": ORIGIN,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla),
+                    "sha256": sha(gzla), "reuse": True}],
+    }, dev=img, ok="reuse_invalid")
+    eq(lib.sha256_file(img), before, "tampered asset reuse_invalid wrote nothing")
+
+    # 2. Providing fallback src with reuse: true repairs from src and succeeds!
+    r = lib.gc("install", {
+        "app": app, "src": p_v2, "size": len(v2), "sha256": sha(v2), "origin": ORIGIN,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla),
+                    "sha256": sha(gzla), "reuse": True, "src": p_gzla}],
+    }, dev=img)
+    eq((r["version"], r["replaced"]), ("1.1.0", "1.0.0"))
+    eq(lib.cat(img, f"/{APPS}/{app}/assets/sub/tex.png"), b"PNG" * 2048, "fallback repaired file")
+    lib.fsck(img)
+
+    # 3. Mismatched origins.json asset sha256 -> reuse_invalid.
+    orig = json.loads(lib.cat(img, "/device/store/origins.json"))
+    orig_saved = json.dumps(orig, indent=2).encode()
+    orig[app]["assets"][0]["sha256"] = "0" * 64
+    lib.debugfs(img, ["rm /device/store/origins.json"], write=True)
+    put_file(img, "/device/store/origins.json", json.dumps(orig, indent=2).encode(), 0o600)
+    before = lib.sha256_file(img)
+    lib.gc("install", {
+        "app": app, "src": p_v2, "size": len(v2), "sha256": sha(v2), "origin": ORIGIN,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla),
+                    "sha256": sha(gzla), "reuse": True}],
+    }, dev=img, ok="reuse_invalid")
+    eq(lib.sha256_file(img), before, "origin mismatch reuse_invalid wrote nothing")
+    lib.debugfs(img, ["rm /device/store/origins.json"], write=True)
+    put_file(img, "/device/store/origins.json", orig_saved, 0o600)
+
+    # 4. Deleted asset file -> reuse_invalid.
+    lib.debugfs(img, [f"rm /{APPS}/{app}/assets/level1.dat"], write=True)
+    before = lib.sha256_file(img)
+    lib.gc("install", {
+        "app": app, "src": p_v2, "size": len(v2), "sha256": sha(v2), "origin": ORIGIN,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla),
+                    "sha256": sha(gzla), "reuse": True}],
+    }, dev=img, ok="reuse_invalid")
+    eq(lib.sha256_file(img), before, "missing asset file reuse_invalid wrote nothing")
+
+    # 5. Symlink replacing asset file -> reuse_invalid.
+    lib.debugfs(img, [f"symlink /{APPS}/{app}/assets/level1.dat /device/info.json"], write=True)
+    lib.gc("install", {
+        "app": app, "src": p_v2, "size": len(v2), "sha256": sha(v2), "origin": ORIGIN,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla),
+                    "sha256": sha(gzla), "reuse": True}],
+    }, dev=img, ok="reuse_invalid")
+
+    # 6. Missing .gizlet/assets/common.CHECKSUMS -> reuse_invalid.
+    lib.debugfs(img, [f"rm /{APPS}/{app}/.gizlet/assets/common.CHECKSUMS"], write=True)
+    lib.gc("install", {
+        "app": app, "src": p_v2, "size": len(v2), "sha256": sha(v2), "origin": ORIGIN,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla),
+                    "sha256": sha(gzla), "reuse": True}],
+    }, dev=img, ok="reuse_invalid")
+    lib.fsck(img)
+
+
+@test
+def test_schema4_rejections():
+    """Path collisions, sha256 mismatches, forbidden asset.json fields, .gizlet/
+    injection, runtime/service/limit violations: all atomically rejected."""
+    img = base_image("s4rj.img", size=48 * MiB)
+    app = "io.test.rej"
+
+    # Install a healthy baseline v1 app so we prove every rejection leaves it intact.
+    base_gzla = asset_pack(app, "common", "assets", files=[dict(name="ok.bin", data=b"good")])
+    p_base_gzla = write_pkg("rej-base.gzla", base_gzla)
+    base_mf_assets = [{"name": "common", "mount": "assets", "size": len(base_gzla), "sha256": sha(base_gzla)}]
+    base_code = split_code_pkg(app, "1.0.0", base_mf_assets)
+    p_base_code = write_pkg("rej-base.gzl", base_code)
+    lib.gc("install", {
+        "app": app, "src": p_base_code, "size": len(base_code), "sha256": sha(base_code),
+        "origin": ORIGIN,
+        "assets": [{"name": "common", "mount": "assets", "size": len(base_gzla),
+                    "sha256": sha(base_gzla), "src": p_base_gzla}],
+    }, dev=img)
+    before = lib.sha256_file(img)
+
+    def reject(label, code_bytes, asset_specs, expect="invalid"):
+        pc = write_pkg("rj-code.gzl", code_bytes)
+        req_assets = []
+        for idx, sp in enumerate(asset_specs):
+            ra = dict(sp)
+            if "bytes" in ra:
+                raw = ra.pop("bytes")
+                pa = write_pkg(f"rj-a{idx}.gzla", raw)
+                ra.setdefault("src", pa)
+                ra.setdefault("size", len(raw))
+                ra.setdefault("sha256", sha(raw))
+            req_assets.append(ra)
+        args = {"app": app, "src": pc, "size": len(code_bytes), "sha256": sha(code_bytes)}
+        if asset_specs is not None:
+            args["assets"] = req_assets
+        lib.gc("install", args, dev=img, ok=expect)
+        eq(lib.sha256_file(img), before, f"{label}: card modified on rejection")
+
+    # 1. Exact and case-insensitive path collision between code .gzl and .gzla.
+    col_gzla = asset_pack(app, "common", "assets", files=[dict(name="dup.bin", data=b"a")])
+    col_mf = [{"name": "common", "mount": "assets", "size": len(col_gzla), "sha256": sha(col_gzla)}]
+    col_code = split_code_pkg(app, "2.0.0", col_mf, files=[
+        dict(name="bin/run", data=b"r", mode=0o100755),
+        dict(name="assets/dup.bin", data=b"b"),
+    ])
+    reject("exact code-asset collision", col_code, [{"name": "common", "mount": "assets", "bytes": col_gzla}])
+
+    col_case_code = split_code_pkg(app, "2.0.0", col_mf, files=[
+        dict(name="bin/run", data=b"r", mode=0o100755),
+        dict(name="Assets/DUP.bin", data=b"b"),
+    ])
+    reject("case code-asset collision", col_case_code, [{"name": "common", "mount": "assets", "bytes": col_gzla}])
+
+    # File vs directory collision between code and asset.
+    col_dir_code = split_code_pkg(app, "2.0.0", col_mf, files=[
+        dict(name="bin/run", data=b"r", mode=0o100755),
+        dict(name="assets", data=b"i am a file"),
+    ])
+    reject("file-vs-mount-dir collision", col_dir_code, [{"name": "common", "mount": "assets", "bytes": col_gzla}])
+
+    # Collision between two .gzla packs.
+    g1 = asset_pack(app, "p1", "assets", files=[dict(name="same.pak", data=b"1")])
+    g2 = asset_pack(app, "p2", "assets", files=[dict(name="SAME.pak", data=b"2")])
+    c12 = split_code_pkg(app, "2.0.0", [
+        {"name": "p1", "mount": "assets", "size": len(g1), "sha256": sha(g1)},
+        {"name": "p2", "mount": "assets", "size": len(g2), "sha256": sha(g2)},
+    ])
+    reject("asset-asset collision", c12, [
+        {"name": "p1", "mount": "assets", "bytes": g1},
+        {"name": "p2", "mount": "assets", "bytes": g2},
+    ])
+
+    # 2. sha256 & size mismatches (host file vs request, and request vs manifest).
+    reject("gzla host sha256 mismatch", base_code, [
+        {"name": "common", "mount": "assets", "src": p_base_gzla,
+         "size": len(base_gzla), "sha256": "0" * 64},
+    ], expect="checksum")
+    other_gzla = asset_pack(app, "common", "assets", files=[dict(name="other.bin", data=b"diff")])
+    reject("request vs manifest sha256 mismatch", base_code, [
+        {"name": "common", "mount": "assets", "bytes": other_gzla},
+    ], expect="checksum")
+
+    # Order / name / mount mismatch between request and manifest.
+    g_a = asset_pack(app, "a", "a", files=[dict(name="x", data=b"1")])
+    g_b = asset_pack(app, "b", "b", files=[dict(name="y", data=b"2")])
+    c_ab = split_code_pkg(app, "2.0.0", [
+        {"name": "a", "mount": "a", "size": len(g_a), "sha256": sha(g_a)},
+        {"name": "b", "mount": "b", "size": len(g_b), "sha256": sha(g_b)},
+    ])
+    reject("wrong asset order", c_ab, [
+        {"name": "b", "mount": "b", "bytes": g_b},
+        {"name": "a", "mount": "a", "bytes": g_a},
+    ])
+    reject("wrong mount", base_code, [
+        {"name": "common", "mount": "other", "src": p_base_gzla,
+         "size": len(base_gzla), "sha256": sha(base_gzla)},
+    ])
+
+    # 3. Forbidden fields in asset.json (version, target, tier), bad schema/id/name/mount.
+    for bad_key in ("version", "target", "tier"):
+        bad_meta = {"schema": 1, "id": app, "name": "common", "mount": "assets", bad_key: "x"}
+        bg = asset_pack(app, "common", "assets", meta=bad_meta)
+        bc = split_code_pkg(app, "2.0.0", [{"name": "common", "mount": "assets", "size": len(bg), "sha256": sha(bg)}])
+        reject(f"asset.json with {bad_key}", bc, [{"name": "common", "mount": "assets", "bytes": bg}])
+
+    for label, bm in (
+        ("asset.json wrong schema", {"schema": 2, "id": app, "name": "common", "mount": "assets"}),
+        ("asset.json wrong id", {"schema": 1, "id": "io.test.other", "name": "common", "mount": "assets"}),
+        ("asset.json wrong name", {"schema": 1, "id": app, "name": "other", "mount": "assets"}),
+        ("asset.json wrong mount", {"schema": 1, "id": app, "name": "common", "mount": "other"}),
+    ):
+        bg = asset_pack(app, "common", "assets", meta=bm)
+        bc = split_code_pkg(app, "2.0.0", [{"name": "common", "mount": "assets", "size": len(bg), "sha256": sha(bg)}])
+        reject(label, bc, [{"name": "common", "mount": "assets", "bytes": bg}])
+
+    # 4. Forbidden entries in .gzla (manifest.json, .gizlet/, setuid, symlink, Unicode Path) and .gizlet/ in code .gzl.
+    for label, bad_files in (
+        ("manifest.json at root of gzla", [dict(name="manifest.json", data=b"{}")]),
+        ("manifest.json nested in gzla", [dict(name="sub/Manifest.JSON", data=b"{}")]),
+        (".gizlet/ in gzla", [dict(name=".gizlet/evil", data=b"x")]),
+        ("symlink in gzla", [dict(name="ln", data=b"x", mode=0o120777)]),
+        ("setuid in gzla", [dict(name="su", data=b"x", mode=0o104755)]),
+        ("Unicode Path in gzla", [dict(name="up", data=b"x", extra=struct.pack("<HH", 0x7075, 1) + b"\x01")]),
+    ):
+        bg = asset_pack(app, "common", "assets", files=bad_files)
+        bc = split_code_pkg(app, "2.0.0", [{"name": "common", "mount": "assets", "size": len(bg), "sha256": sha(bg)}])
+        reject(label, bc, [{"name": "common", "mount": "assets", "bytes": bg}])
+
+    giz_code = split_code_pkg(app, "2.0.0", base_mf_assets, files=[
+        dict(name="bin/run", data=b"r", mode=0o100755),
+        dict(name=".gizlet/x", data=b"x"),
+    ])
+    reject(".gizlet/ in schema 4 code .gzl", giz_code, [
+        {"name": "common", "mount": "assets", "src": p_base_gzla,
+         "size": len(base_gzla), "sha256": sha(base_gzla)},
+    ])
+
+    # 5. Schema/kind rules: runtime w/ schema 4, schema 3 w/ assets, schema 4 w/ empty assets, service w/ schema 4.
+    rt_s4 = package(app, "2.0.0", files=[dict(name="r.sqfs", data=b"hsqs")],
+                    schema=4, kind="runtime", rootfs="r.sqfs", entry=None, assets=base_mf_assets)
+    reject("runtime with schema 4", rt_s4, [
+        {"name": "common", "mount": "assets", "src": p_base_gzla, "size": len(base_gzla), "sha256": sha(base_gzla)},
+    ])
+    s3_with_assets = package(app, "2.0.0", schema=3, kind="app", assets=base_mf_assets)
+    reject("schema 3 with manifest assets", s3_with_assets, [])
+    s4_empty = package(app, "2.0.0", schema=4, kind="app", assets=[])
+    reject("schema 4 with empty assets", s4_empty, [])
+    s4_svc = package(app, "2.0.0", schema=4, kind="service", assets=base_mf_assets)
+    reject("schema 4 service unsupported", s4_svc, [
+        {"name": "common", "mount": "assets", "src": p_base_gzla, "size": len(base_gzla), "sha256": sha(base_gzla)},
+    ], expect="unsupported")
+    s3_plain = package(app, "2.0.0", schema=3, kind="app")
+    reject("request assets on schema 3", s3_plain, [
+        {"name": "common", "mount": "assets", "src": p_base_gzla, "size": len(base_gzla), "sha256": sha(base_gzla)},
+    ])
+
+    # 6. Native binary entry (no runner) and payload MUST be in code .gzl, never in .gzla.
+    entry_in_gzla = asset_pack(app, "common", "bin", files=[dict(name="run", data=b"#!/bin/sh\n", mode=0o100755)])
+    c_no_entry = split_code_pkg(app, "2.0.0", [
+        {"name": "common", "mount": "bin", "size": len(entry_in_gzla), "sha256": sha(entry_in_gzla)},
+    ], files=[dict(name="readme.txt", data=b"hi")], entry="bin/run")
+    reject("native entry inside .gzla", c_no_entry, [{"name": "common", "mount": "bin", "bytes": entry_in_gzla}])
+
+    pay_in_gzla = asset_pack(app, "common", "", files=[dict(name="game.sqfs", data=b"hsqs")])
+    c_pay_in_gzla = split_code_pkg(app, "2.0.0", [
+        {"name": "common", "size": len(pay_in_gzla), "sha256": sha(pay_in_gzla)},
+    ], files=[dict(name="readme.txt", data=b"hi")], entry=None, runner="io.test.rt", payload="game.sqfs")
+    reject("payload inside .gzla", c_pay_in_gzla, [{"name": "common", "bytes": pay_in_gzla}])
+
+    # 7. Combined limits: > 20,000 entries and > 4 GiB unpacked.
+    big_gzla = asset_pack(app, "common", "assets", files=[
+        dict(name=f"f{i}", data=b"", method=0) for i in range(19997)
+    ])
+    c_many = split_code_pkg(app, "2.0.0", [
+        {"name": "common", "mount": "assets", "size": len(big_gzla), "sha256": sha(big_gzla)},
+    ], files=[dict(name="bin/run", data=b"r", mode=0o100755), dict(name="e1", data=b""), dict(name="e2", data=b"")])
+    reject("combined entries > 20000", c_many, [{"name": "common", "mount": "assets", "bytes": big_gzla}])
+
+    huge_gzla = asset_pack(app, "common", "assets", files=[
+        dict(name="h1", data=b"", size=0x80000001, method=0),
+        dict(name="h2", data=b"", size=0x80000001, method=0),
+    ])
+    c_huge = split_code_pkg(app, "2.0.0", [
+        {"name": "common", "mount": "assets", "size": len(huge_gzla), "sha256": sha(huge_gzla)},
+    ])
+    reject("combined unpacked > 4 GiB", c_huge, [{"name": "common", "mount": "assets", "bytes": huge_gzla}])
+
+    # 8. Malformed request assets[] arguments.
+    good_a = {"name": "common", "mount": "assets", "size": len(base_gzla),
+              "sha256": sha(base_gzla), "src": p_base_gzla}
+    for bad_a in (
+        dict(good_a, name="BadName"),
+        dict(good_a, name=".dot"),
+        dict(good_a, name="a" * 33),
+        dict(good_a, mount="/abs"),
+        dict(good_a, mount="assets/"),
+        dict(good_a, mount="a/../b"),
+        dict(good_a, mount=".gizlet"),
+        dict(good_a, mount=".gizlet/sub"),
+        dict(good_a, inbox="bad.gzl", src=None),
+        dict(good_a, inbox="ok.gzla"),  # both src and inbox
+        {"name": "common", "mount": "assets", "size": len(base_gzla), "sha256": sha(base_gzla)},  # no src/inbox/reuse
+    ):
+        a = {k: v for k, v in bad_a.items() if v is not None}
+        lib.gc("install", {"app": app, "src": p_base_code, "size": len(base_code),
+                           "sha256": sha(base_code), "assets": [a]}, dev=img, ok="invalid")
+    # Duplicate asset name & > 8 assets.
+    lib.gc("install", {"app": app, "src": p_base_code, "size": len(base_code),
+                       "sha256": sha(base_code), "assets": [good_a, good_a]}, dev=img, ok="invalid")
+    lib.gc("install", {"app": app, "src": p_base_code, "size": len(base_code),
+                       "sha256": sha(base_code),
+                       "assets": [dict(good_a, name=f"a{i}") for i in range(9)]}, dev=img, ok="invalid")
+    eq(lib.sha256_file(img), before, "card completely unchanged after all rejections")
+    lib.fsck(img)
+
+
+@test
+def test_crash_schema4_and_reuse():
+    """Crash-anywhere test for Schema 4 fresh install AND hard-link reuse update:
+    e2fsck -p repairs every cut without asking, e2fsck -fn is clean, and recovery
+    leaves exactly the old or new state with intact inodes and Links == 1."""
+    app = "io.test.cr4"
+    probe_pkg = package("io.test.probe", "1.0.0", files=[dict(name="bin/run", data=b"#!/bin/sh\n")])
+    p_probe = write_pkg("cr4-probe.gzl", probe_pkg)
+
+    gzla = asset_pack(app, "common", "assets", files=[
+        dict(name="pak.bin", data=b"P" * 16384),
+        dict(name="sub/data.txt", data=b"D" * 5000),
+    ])
+    p_gzla = write_pkg("cr4-common.gzla", gzla)
+    mf_assets = [{"name": "common", "mount": "assets", "size": len(gzla), "sha256": sha(gzla)}]
+    v1 = split_code_pkg(app, "1.0.0", mf_assets, files=[
+        dict(name="bin/run", data=b"#!/bin/sh\necho 1\n", mode=0o100755),
+        dict(name="ver.txt", data=b"v1"),
+    ])
+    p_v1 = write_pkg("cr4-1.0.0.gzl", v1)
+    v2 = split_code_pkg(app, "2.0.0", mf_assets, files=[
+        dict(name="bin/run", data=b"#!/bin/sh\necho 2\n", mode=0o100755),
+        dict(name="ver.txt", data=b"v2"),
+    ])
+    p_v2 = write_pkg("cr4-2.0.0.gzl", v2)
+
+    def recover_and_snapshot(img):
+        # Run a tiny probe install to invoke card-tool's own Library::recover + Store::recover.
+        lib.gc("install", {"app": "io.test.probe", "src": p_probe, "size": len(probe_pkg),
+                           "sha256": sha(probe_pkg)}, dev=img)
+        lib.fsck(img)
+        info = lib.gc("info", dev=img)
+        pkgs = {p["id"]: p for p in info["packages"]}
+        ver = pkgs[app]["manifest"]["version"] if app in pkgs else None
+        orig = info["origins"].get(app)
+        # Single debugfs call to check no leftover hidden dirs/pending.json, file contents, and Links == 1.
+        d1, d2, d3 = lib.path("cr4-d1"), lib.path("cr4-d2"), lib.path("cr4-d3")
+        cmds = [f'ls -p "/{APPS}"', 'ls -p "/device/store"']
+        if ver is not None:
+            for dp in (d1, d2, d3):
+                if os.path.exists(dp):
+                    os.remove(dp)
+            cmds += [
+                f'stat "/{APPS}/{app}/assets/pak.bin"',
+                f'stat "/{APPS}/{app}/assets/sub/data.txt"',
+                f'dump "/{APPS}/{app}/assets/pak.bin" {d1}',
+                f'dump "/{APPS}/{app}/assets/sub/data.txt" {d2}',
+                f'dump "/{APPS}/{app}/ver.txt" {d3}',
+            ]
+        out = lib.debugfs(img, cmds)
+        for line in out.splitlines():
+            m = re.match(r"^/(\d+)/(\d+)/(\d+)/(\d+)/(.*)/(\d*)/$", line)
+            if not m or m.group(1) == "0":
+                continue
+            name = m.group(5)
+            check(name != "pending.json", "recovery left pending.json")
+            if name not in (".", ".."):
+                check(not name.startswith("."), f"recovery left hidden entry: {name}")
+        if ver is not None:
+            links = [int(x) for x in re.findall(r"Links:\s*(\d+)", out)]
+            eq(links, [1, 1], f"reused files have Links == 1 after recovery: {links}")
+            eq(open(d1, "rb").read(), b"P" * 16384, "pak.bin intact")
+            eq(open(d2, "rb").read(), b"D" * 5000, "data.txt intact")
+            eq(open(d3, "rb").read(), b"v1" if ver == "1.0.0" else b"v2")
+        return ver, orig
+
+    def run_cuts(base_img, req_args, allowed_states, tag):
+        step = int(os.environ.get("GC_TEST_CRASH_STEP", "1"))
+        cut_img = lib.path(f"{tag}-cut.img")
+        seen = {}
+        n = 0
+        while n < 2000:
+            shutil.copyfile(base_img, cut_img)
+            env = dict(os.environ, GIZLET_CARD_TEST_CRASH_AFTER=str(n))
+            p = subprocess.run([lib.BIN, "--device", cut_img, "install", json.dumps(req_args)],
+                               capture_output=True, env=env)
+            if p.returncode == 0:
+                return n, seen
+            eq(p.returncode, 99, f"{tag} cut {n}: {p.stdout!r} {p.stderr!r}")
+            rc, out = lib.fsck_preen(cut_img)
+            check(rc in (0, 1), f"{tag} cut {n}: e2fsck -p exited {rc}:\n{out}")
+            lib.fsck(cut_img)
+            state = recover_and_snapshot(cut_img)
+            matched = None
+            for name, want in allowed_states.items():
+                if state == want:
+                    matched = name
+                    break
+            check(matched is not None, f"{tag} cut {n}: unexpected state {state!r}, want one of {allowed_states!r}")
+            seen[matched] = seen.get(matched, 0) + 1
+            n += step
+        raise Failure(f"{tag}: never finished")
+
+    # Part A: Fresh Schema 4 install cut before every write.
+    base0 = base_image("cr4-fresh.img", size=32 * MiB)
+    req_fresh = {
+        "app": app, "src": p_v1, "size": len(v1), "sha256": sha(v1), "origin": ORIGIN,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla),
+                    "sha256": sha(gzla), "src": p_gzla}],
+    }
+    full1 = lib.path("cr4-full1.img")
+    shutil.copyfile(base0, full1)
+    lib.gc("install", req_fresh, dev=full1)
+    state_v1 = recover_and_snapshot(lib.path("cr4-s1.img") if shutil.copyfile(full1, lib.path("cr4-s1.img")) else full1)
+    n1, seen1 = run_cuts(base0, req_fresh, {"absent": (None, None), "v1": state_v1}, "cr4-fresh")
+    check(seen1.get("absent", 0) > 0 and seen1.get("v1", 0) > 0, f"fresh cuts: {seen1}")
+
+    # Part B: Hard-link reuse update (v1 -> v2) cut before EVERY SINGLE write.
+    req_reuse = {
+        "app": app, "src": p_v2, "size": len(v2), "sha256": sha(v2),
+        "origin": dict(ORIGIN, channel="dev"),
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla),
+                    "sha256": sha(gzla), "reuse": True}],
+    }
+    full2 = lib.path("cr4-full2.img")
+    shutil.copyfile(full1, full2)
+    lib.gc("install", req_reuse, dev=full2)
+    state_v2 = recover_and_snapshot(lib.path("cr4-s2.img") if shutil.copyfile(full2, lib.path("cr4-s2.img")) else full2)
+    n2, seen2 = run_cuts(full1, req_reuse, {"v1": state_v1, "v2": state_v2}, "cr4-reuse")
+    check(seen2.get("v1", 0) > 0 and seen2.get("v2", 0) > 0, f"reuse cuts: {seen2}")
+    return f"fresh {n1} writes {seen1}; reuse {n2} writes {seen2}"
+
+
 if __name__ == "__main__":
     os.makedirs(lib.WORK, exist_ok=True)
     sys.exit(lib.main())

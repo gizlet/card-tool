@@ -75,6 +75,8 @@ def main(disk, summary_path):
         origins = json.loads(lib.cat(disk, "/device/store/origins.json", off))
         for app, repo in summary["origins"].items():
             lib.eq(origins[app]["repo"], repo, f"origin of {app}")
+        for app, want_assets in summary.get("split_origin_assets", {}).items():
+            lib.eq(origins[app].get("assets"), want_assets, f"origin assets of {app}")
         lib.check(not set(summary["removed_apps"]) & set(origins), "no origin for removed apps")
         lib.check(not set(summary.get("removed_runtimes", [])) & set(origins), "no origin for runtimes")
         stars = lib.cat(disk, f"/profiles/{lib.PROFILE}/launcher/inbox-stars", off)

@@ -540,6 +540,125 @@ def test_stage_keep():
     fsck(img)
 
 
+@test
+def test_stage_and_info_inbox_v2():
+    """Inbox v2: plan.json schema 2 with companion .gzla assets (staged and reused),
+    and info reporting unpacked_bytes/unpacked_entries for .gzla files."""
+    import zipfile
+    img = base_fs()
+    d = fresh_dir("inbox-v2")
+    code_path = os.path.join(d, "io.gizlet.svc-0.2.0-aarch64-unknown-linux-gnu-lite.gzl")
+    with zipfile.ZipFile(code_path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("manifest.json", b'{"schema":4,"kind":"service"}')
+        z.writestr("bin/svc", b"s" * 40000)
+    asset_path = os.path.join(d, "io.gizlet.svc-assets-models.gzla")
+    with zipfile.ZipFile(asset_path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("asset.json", b'{"schema":1,"id":"io.gizlet.svc","name":"models","mount":"models"}')
+        z.writestr("CHECKSUMS", b"")
+        z.writestr("weights.bin", b"w" * 120000)
+
+    f_code = {"name": os.path.basename(code_path), "src": code_path,
+              "size": os.path.getsize(code_path), "sha256": sha256_file(code_path)}
+    f_asset = {"name": os.path.basename(asset_path), "src": asset_path,
+               "size": os.path.getsize(asset_path), "sha256": sha256_file(asset_path)}
+
+    plan_v2 = {
+        "schema": 2,
+        "id": "20261216T000000Z-v2",
+        "from": "gizlet-card tests",
+        "changes": [
+            {
+                "op": "install",
+                "file": f_code["name"],
+                "id": "io.gizlet.svc",
+                "version": "0.2.0",
+                "kind": "service",
+                "size": f_code["size"],
+                "sha256": f_code["sha256"],
+                "assets": [
+                    {
+                        "name": "models",
+                        "file": f_asset["name"],
+                        "mount": "models",
+                        "size": f_asset["size"],
+                        "sha256": f_asset["sha256"],
+                    },
+                    {
+                        "name": "cached",
+                        "mount": "cached",
+                        "size": 1024,
+                        "sha256": "aa" * 32,
+                        "reuse": True,
+                    },
+                ],
+                "repo": "gizlet.io/alice/svc",
+                "channel": "stable",
+            }
+        ],
+    }
+
+    r = gc("stage", {"plan": plan_v2, "files": [f_code, f_asset], "dirs": []}, dev=img)
+    eq(r, {"written": f_code["size"] + f_asset["size"], "verified": True})
+    fsck(img)
+
+    info = gc("info", dev=img)
+    eq(info["plan"], plan_v2, "info returns schema 2 plan")
+    inbox = {e["name"]: e for e in info["inbox"]}
+    eq((inbox[f_code["name"]]["unpacked_bytes"], inbox[f_code["name"]]["unpacked_entries"]),
+       (len(b'{"schema":4,"kind":"service"}') + 40000, 2), "code .gzl unpacked")
+    eq((inbox[f_asset["name"]]["unpacked_bytes"], inbox[f_asset["name"]]["unpacked_entries"]),
+       (len(b'{"schema":1,"id":"io.gizlet.svc","name":"models","mount":"models"}') + 120000, 3),
+       "companion .gzla unpacked")
+
+    # Keeping the staged .gzla without src works cleanly.
+    kept_asset = {k: f_asset[k] for k in ("name", "size", "sha256")}
+    kept_code = {k: f_code[k] for k in ("name", "size", "sha256")}
+    r2 = gc("stage", {"plan": plan_v2, "files": [kept_code, kept_asset]}, dev=img)
+    eq(r2, {"written": 0, "verified": True})
+    fsck(img)
+
+    # Validation rejections leave card untouched.
+    before = sha256_file(img)
+    # 1. Unsupported plan schema 3.
+    gc("stage", {"plan": dict(plan_v2, schema=3), "files": [kept_code, kept_asset]},
+       dev=img, ok="invalid")
+    # 2. Schema 1 with non-empty install assets.
+    gc("stage", {"plan": dict(plan_v2, schema=1), "files": [kept_code, kept_asset]},
+       dev=img, ok="invalid")
+    # 3. Missing companion .gzla in files[].
+    gc("stage", {"plan": plan_v2, "files": [kept_code]}, dev=img, ok="invalid")
+    # 4. Non-reuse asset without file.
+    bad_no_file = json.loads(json.dumps(plan_v2))
+    del bad_no_file["changes"][0]["assets"][0]["file"]
+    gc("stage", {"plan": bad_no_file, "files": [kept_code, kept_asset]}, dev=img, ok="invalid")
+    # 5. Asset file not ending in .gzla.
+    bad_ext = json.loads(json.dumps(plan_v2))
+    bad_ext["changes"][0]["assets"][0]["file"] = f_code["name"]
+    bad_ext["changes"][0]["assets"][0]["size"] = f_code["size"]
+    bad_ext["changes"][0]["assets"][0]["sha256"] = f_code["sha256"]
+    gc("stage", {"plan": bad_ext, "files": [kept_code]}, dev=img, ok="invalid")
+    # 6. Asset sha256 mismatch with staged file.
+    bad_sha = json.loads(json.dumps(plan_v2))
+    bad_sha["changes"][0]["assets"][0]["sha256"] = "0" * 64
+    gc("stage", {"plan": bad_sha, "files": [kept_code, kept_asset]}, dev=img, ok="invalid")
+    # 7. Asset size mismatch with staged file.
+    bad_sz = json.loads(json.dumps(plan_v2))
+    bad_sz["changes"][0]["assets"][0]["size"] = f_asset["size"] + 1
+    gc("stage", {"plan": bad_sz, "files": [kept_code, kept_asset]}, dev=img, ok="invalid")
+    # 8. Invalid asset name / duplicate name / forbidden mount.
+    bad_name = json.loads(json.dumps(plan_v2))
+    bad_name["changes"][0]["assets"][0]["name"] = "Bad_Name"
+    gc("stage", {"plan": bad_name, "files": [kept_code, kept_asset]}, dev=img, ok="invalid")
+    bad_dup = json.loads(json.dumps(plan_v2))
+    bad_dup["changes"][0]["assets"][1]["name"] = "models"
+    gc("stage", {"plan": bad_dup, "files": [kept_code, kept_asset]}, dev=img, ok="invalid")
+    bad_mnt = json.loads(json.dumps(plan_v2))
+    bad_mnt["changes"][0]["assets"][0]["mount"] = ".gizlet/x"
+    gc("stage", {"plan": bad_mnt, "files": [kept_code, kept_asset]}, dev=img, ok="invalid")
+    eq(sha256_file(img), before, "rejected inbox v2 stages wrote nothing")
+    fsck(img)
+
+
 # ---------------------------------------------------------------- files
 
 def nfd(s):

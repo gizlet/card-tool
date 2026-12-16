@@ -210,6 +210,56 @@ int gc_utf8_valid(const char *s, size_t len)
 	return 1;
 }
 
+/* ^[a-z0-9][a-z0-9._-]{0,31}$ */
+int gc_asset_name_ok(const char *s, size_t len)
+{
+	size_t i;
+
+	if (!s || len < 1 || len > 32)
+		return 0;
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char) s[i];
+
+		if (i == 0) {
+			if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')))
+				return 0;
+		} else {
+			if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			      c == '.' || c == '_' || c == '-'))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+/* Empty string, or normalized relative POSIX subpath not under .gizlet/. */
+int gc_asset_mount_ok(const char *s, size_t len)
+{
+	const char *slash;
+	size_t first_len;
+
+	if (!s)
+		return 0;
+	if (len == 0)
+		return 1;
+	if (memchr(s, 0, len) || !rust_utf8_ok(s, len))
+		return 0;
+	if (zip_name_problem(s) != NULL)
+		return 0;
+	slash = strchr(s, '/');
+	first_len = slash ? (size_t) (slash - s) : len;
+	if (first_len == 7 &&
+	    s[0] == '.' &&
+	    (s[1] == 'g' || s[1] == 'G') &&
+	    (s[2] == 'i' || s[2] == 'I') &&
+	    (s[3] == 'z' || s[3] == 'Z') &&
+	    (s[4] == 'l' || s[4] == 'L') &&
+	    (s[5] == 'e' || s[5] == 'E') &&
+	    (s[6] == 't' || s[6] == 'T'))
+		return 0;
+	return 1;
+}
+
 /* The time, in nanoseconds, never the same twice in a process: every file
  * gizlet-card writes gets its own modification time, as the launcher's
  * install stamps (manifest.json's mtime) assume. */

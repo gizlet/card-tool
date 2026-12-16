@@ -151,6 +151,33 @@ def write_app_package(path, app, version, extra_mf=None):
         return f.read(), want, sum(len(d) for d, m in files.values())
 
 
+def write_asset_pack(path, app, name, mount, asset_files):
+    """A .gzla companion asset pack with asset.json and CHECKSUMS."""
+    meta = {"schema": 1, "id": app, "name": name}
+    if mount:
+        meta["mount"] = mount
+    files = dict(asset_files)
+    files["asset.json"] = (json.dumps(meta).encode(), 0o644)
+    sums = "".join(f"{hashlib.sha256(d).hexdigest()}  {n}\n" for n, (d, m) in files.items())
+    sums_bytes = sums.encode()
+    files["CHECKSUMS"] = (sums_bytes, 0o644)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        for n, (d, m) in files.items():
+            zi = zipfile.ZipInfo(n, date_time=(2026, 12, 7, 0, 0, 0))
+            zi.create_system = 3
+            zi.external_attr = (0o100000 | m) << 16
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(zi, d)
+    want = {}
+    for n, (d, m) in asset_files.items():
+        mp = f"{mount}/{n}" if mount else n
+        want[mp] = [hashlib.sha256(d).hexdigest(), 0o755 if m & 0o111 else 0o644]
+    want[f".gizlet/assets/{name}.CHECKSUMS"] = [hashlib.sha256(sums_bytes).hexdigest(), 0o644]
+    with open(path, "rb") as f:
+        return f.read(), want
+
+
 def install_tests(card, work, summary):
     """install and uninstall: apps straight into device/packages/apps."""
     origin = {"repo": "github.com/gizlet/smoke", "repository_id": 1, "channel": "stable"}
@@ -202,6 +229,42 @@ def install_tests(card, work, summary):
            f"info packages: {[(p['id'], p['bytes']) for p in pkgs.values()]}, {total} bytes expected")
     expect(results[3]["boot_profile"] == PROFILE, f"boot_profile: {results[3]['boot_profile']}")
     expect(results[3]["origins"]["io.gizlet.smoke-one"]["version"] == "1.1.0", "origin")
+
+    # Schema 4 split-asset install followed by reuse: true update on Windows.
+    split_app = "io.gizlet.smoke-split"
+    split_origin = {"repo": "gizlet.io/alice/smoke-split", "repository_id": 3, "channel": "stable"}
+    gzla_path = os.path.join(work, "apps", f"{split_app}-assets-common.gzla")
+    gzla_data, gzla_want = write_asset_pack(gzla_path, split_app, "common", "assets", {
+        "game.pak": (os.urandom(120000), 0o644),
+        "tools/run.sh": (b"#!/bin/sh\necho ok\n", 0o755),
+    })
+    gzla_sha = hashlib.sha256(gzla_data).hexdigest()
+    split_assets_mf = [{"name": "common", "mount": "assets", "size": len(gzla_data), "sha256": gzla_sha}]
+    split_v1_path = os.path.join(work, "apps", f"{split_app}-1.0.0.gzl")
+    split_v1, _, _ = write_app_package(split_v1_path, split_app, "1.0.0",
+                                       extra_mf={"schema": 4, "kind": "app", "assets": split_assets_mf})
+    r = card.run("install", {
+        "app": split_app, "src": split_v1_path, "size": len(split_v1),
+        "sha256": hashlib.sha256(split_v1).hexdigest(), "origin": split_origin,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla_data),
+                    "sha256": gzla_sha, "src": gzla_path}],
+    })
+    expect((r["id"], r["version"], r["replaced"]) == (split_app, "1.0.0", None), f"split v1: {r}")
+    split_v2_path = os.path.join(work, "apps", f"{split_app}-1.1.0.gzl")
+    split_v2, split_v2_want, _ = write_app_package(split_v2_path, split_app, "1.1.0",
+                                                   extra_mf={"schema": 4, "kind": "app", "assets": split_assets_mf})
+    r2 = card.run("install", {
+        "app": split_app, "src": split_v2_path, "size": len(split_v2),
+        "sha256": hashlib.sha256(split_v2).hexdigest(), "origin": split_origin,
+        "assets": [{"name": "common", "mount": "assets", "size": len(gzla_data),
+                    "sha256": gzla_sha, "reuse": True}],
+    })
+    expect((r2["id"], r2["version"], r2["replaced"]) == (split_app, "1.1.0", "1.0.0"), f"split reuse v2: {r2}")
+    combined_want = dict(split_v2_want)
+    combined_want.update(gzla_want)
+    summary["apps"][split_app] = combined_want
+    summary["origins"][split_app] = split_origin["repo"]
+    summary["split_origin_assets"] = {split_app: split_assets_mf}
 
 
 def open_handle(device, write):

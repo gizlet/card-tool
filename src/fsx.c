@@ -1156,6 +1156,43 @@ int fsx_link(ext2_ino_t dir, const char *name, ext2_ino_t ino, int ftype, blk64_
 	return err ? gc_fail_ext2(err, "linking %s", name) : 0;
 }
 
+int fsx_hardlink(ext2_ino_t dir, const char *name, ext2_ino_t ino, blk64_t prefer)
+{
+	struct ext2_inode_large inode;
+	ext2_ino_t existing;
+	long long now;
+	long ns;
+
+	if (!ext2fs_lookup(FS, dir, name, strlen(name), NULL, &existing))
+		return gc_fail("exists", "%s already exists", name);
+	if (fsx_read_inode(ino, &inode))
+		return -1;
+	if (!LINUX_S_ISREG(inode.i_mode))
+		return gc_fail("invalid", "inode %u is not a regular file", ino);
+	if (inode.i_links_count < 1 || inode.i_links_count >= EXT2_LINK_MAX)
+		return gc_fail("reuse_invalid", "inode %u link count %u cannot be incremented",
+			       ino, (unsigned) inode.i_links_count);
+	/* Write the incremented link count before adding the directory entry:
+	 * if cut short before linking, e2fsck -p fixes the ref count cleanly. */
+	inode.i_links_count++;
+	gc_now(&now, &ns);
+	inode.i_ctime = (__u32) now;
+	if (has_extra(&inode, EXTRA_END(i_ctime_extra)))
+		inode.i_ctime_extra = extra_ns(now, ns);
+	if (fsx_write_inode(ino, &inode))
+		return -1;
+	if (fsx_link(dir, name, ino, EXT2_FT_REG_FILE, prefer)) {
+		struct gc_error saved = gc_err;
+
+		gc_clear_error();
+		inode.i_links_count--;
+		fsx_write_inode(ino, &inode);
+		gc_err = saved;
+		return -1;
+	}
+	return 0;
+}
+
 int fsx_create(ext2_ino_t parent, const char *name, int mode,
 	       unsigned long long size, long long (*read)(void *, void *, size_t),
 	       void *priv, unsigned char sha[32], uint64_t *done, uint64_t total,

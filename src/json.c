@@ -680,6 +680,11 @@ struct jv *json_new_object(int ordered)
 	return v;
 }
 
+struct jv *json_new_array(void)
+{
+	return new_value(JV_ARR);
+}
+
 /* Appends key (a string; NULL in an array) and item, both owned from now on. */
 void json_push(struct jv *obj, struct jv *key, struct jv *item)
 {

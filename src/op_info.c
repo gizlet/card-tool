@@ -382,7 +382,8 @@ static int is_package_name(const char *name)
 {
 	size_t n = strlen(name);
 
-	return n > 4 && !strcmp(name + n - 4, ".gzl");
+	return (n > 4 && !strcmp(name + n - 4, ".gzl")) ||
+	       (n > 5 && !strcmp(name + n - 5, ".gzla"));
 }
 
 static cJSON *inbox_list(void)
