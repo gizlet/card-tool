@@ -16,7 +16,7 @@
 #include "ext2fs/ext2fs.h"
 #include "cJSON.h"
 
-#define GC_VERSION "0.4.1"
+#define GC_VERSION "0.5.0"
 #define GC_DATA_UUID "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
 
 /*
@@ -79,6 +79,8 @@ void gc_now(long long *sec, long *nsec);
 char *gc_strdup(const char *s);
 void *gc_xmalloc(size_t n);
 int gc_utf8_valid(const char *s, size_t len);
+int gc_asset_name_ok(const char *s, size_t len);
+int gc_asset_mount_ok(const char *s, size_t len);
 
 /* ---- json.c: JSON as serde_json reads and writes it ---- */
 enum { JV_NULL, JV_BOOL, JV_NUM, JV_STR, JV_ARR, JV_OBJ };
@@ -112,6 +114,7 @@ struct jv *json_copy(const struct jv *v);
 struct jv *json_new_string(const char *s);
 struct jv *json_new_stringn(const char *s, size_t len);
 struct jv *json_new_object(int ordered);
+struct jv *json_new_array(void);
 void json_push(struct jv *obj, struct jv *key, struct jv *item);
 struct jv *json_get(const struct jv *obj, const char *key);	/* the last one */
 void json_normalize(struct jv *obj);	/* sorted, last of equal keys, ordered */
@@ -309,6 +312,9 @@ int fsx_mkdir_at(ext2_ino_t parent, const char *name, int mode, long long mtime,
 		 ext2_ino_t *ino, blk64_t prefer);
 /* Links name in dir, in the block prefer when it has room (0: anywhere). */
 int fsx_link(ext2_ino_t dir, const char *name, ext2_ino_t ino, int ftype, blk64_t prefer);
+/* Hard-links an existing regular file inode into dir, incrementing
+ * i_links_count on disk before adding the directory entry. */
+int fsx_hardlink(ext2_ino_t dir, const char *name, ext2_ino_t ino, blk64_t prefer);
 /* A new regular file of `size` bytes from read(), which returns what it
  * read (less only at the end) or -1; hashed into sha when given. */
 int fsx_create(ext2_ino_t parent, const char *name, int mode,

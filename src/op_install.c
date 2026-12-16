@@ -30,10 +30,14 @@
 
 #define FS (card.fs)
 #define MANIFEST "manifest.json"
+#define ASSET_META "asset.json"
 #define CHECKSUMS "CHECKSUMS"
 #define STAGING ".install-gizlet-card"
 #define TRASH_SUFFIX "-gizlet-card"
 #define MAX_TOTAL_BYTES (8ULL << 30)
+#define MAX_SPLIT_TOTAL_BYTES (4ULL << 30)
+#define MAX_COMBINED_ENTRIES 20000
+#define MAX_ASSETS 8
 #define MAX_MANIFEST_BYTES (64ULL << 10)
 #define MAX_CHECKSUMS_BYTES (4ULL << 20)
 #define MAX_SMALL (16u << 20)
@@ -174,6 +178,131 @@ static char *concat3(const char *a, const char *b, const char *c)
 	return s;
 }
 
+static char *mount_join(const char *mount, const char *rel)
+{
+	if (!mount || !*mount)
+		return gc_strdup(rel);
+	return concat3(mount, "/", rel);
+}
+
+static char *ascii_lower_str(const char *s)
+{
+	char *out = gc_strdup(s), *p;
+
+	for (p = out; *p; p++)
+		if (*p >= 'A' && *p <= 'Z')
+			*p += 32;
+	return out;
+}
+
+static int is_gizlet_path(const char *path)
+{
+	const char *slash = strchr(path, '/');
+	size_t n = slash ? (size_t) (slash - path) : strlen(path);
+
+	return n == 7 &&
+	       path[0] == '.' &&
+	       (path[1] == 'g' || path[1] == 'G') &&
+	       (path[2] == 'i' || path[2] == 'I') &&
+	       (path[3] == 'z' || path[3] == 'Z') &&
+	       (path[4] == 'l' || path[4] == 'L') &&
+	       (path[5] == 'e' || path[5] == 'E') &&
+	       (path[6] == 't' || path[6] == 'T');
+}
+
+static int has_manifest_basename(const char *path)
+{
+	const char *slash = strrchr(path, '/');
+	const char *base = slash ? slash + 1 : path;
+
+	return rust_eq_ignore_ascii_case(base, MANIFEST);
+}
+
+static int parse_hex64(const char *sha, char lower[65], unsigned char digest[32])
+{
+	int i;
+
+	if (!sha || strlen(sha) != 64)
+		return -1;
+	for (i = 0; i < 64; i++)
+		lower[i] = sha[i] >= 'A' && sha[i] <= 'F' ? (char) (sha[i] + 32) : sha[i];
+	lower[64] = 0;
+	if (!hex_lower(lower, 64, 64))
+		return -1;
+	for (i = 0; i < 32; i++) {
+		unsigned hi = lower[2 * i] <= '9' ? lower[2 * i] - '0' : lower[2 * i] - 'a' + 10;
+		unsigned lo = lower[2 * i + 1] <= '9' ? lower[2 * i + 1] - '0' : lower[2 * i + 1] - 'a' + 10;
+
+		digest[i] = (unsigned char) (hi << 4 | lo);
+	}
+	return 0;
+}
+
+struct pathset {
+	char **slot;
+	size_t cap, n;
+};
+
+static unsigned long pathset_hash(const char *s)
+{
+	unsigned long h = 2166136261u;
+
+	while (*s)
+		h = (h ^ (unsigned char) *s++) * 16777619u;
+	return h;
+}
+
+/* Takes ownership of k. Returns 1 if inserted, 0 if already present. */
+static int pathset_insert(struct pathset *s, char *k)
+{
+	size_t i;
+
+	if ((s->n + 1) * 2 > s->cap) {
+		struct pathset b = { NULL, s->cap ? s->cap * 2 : 64, 0 };
+
+		b.slot = calloc(b.cap, sizeof(char *));
+		if (!b.slot) {
+			fputs("gizlet-card: out of memory\n", stderr);
+			exit(1);
+		}
+		for (i = 0; i < s->cap; i++)
+			if (s->slot[i])
+				pathset_insert(&b, s->slot[i]);
+		free(s->slot);
+		*s = b;
+	}
+	for (i = pathset_hash(k) % s->cap; s->slot[i]; i = (i + 1) % s->cap)
+		if (!strcmp(s->slot[i], k)) {
+			free(k);
+			return 0;
+		}
+	s->slot[i] = k;
+	s->n++;
+	return 1;
+}
+
+static int pathset_has(const struct pathset *s, const char *k)
+{
+	size_t i;
+
+	if (!s->cap)
+		return 0;
+	for (i = pathset_hash(k) % s->cap; s->slot[i]; i = (i + 1) % s->cap)
+		if (!strcmp(s->slot[i], k))
+			return 1;
+	return 0;
+}
+
+static void pathset_free(struct pathset *s)
+{
+	size_t i;
+
+	for (i = 0; i < s->cap; i++)
+		free(s->slot[i]);
+	free(s->slot);
+	memset(s, 0, sizeof(*s));
+}
+
 /* str::lines: the next line, without its \n or \r\n. */
 static int next_line(const char *t, size_t len, size_t *pos, const char **line, size_t *n)
 {
@@ -306,10 +435,20 @@ static int room_beside(ext2_ino_t dir, const char *name, unsigned *room)
 
 /* ---- manifest.json: Manifest::parse ---- */
 
+struct manifest_asset {
+	const struct jv *name;
+	const struct jv *mount;		/* NULL when omitted/null -> "" */
+	unsigned long long size;
+	const struct jv *sha256;
+};
+
 struct manifest {
 	struct jv *root;
+	unsigned long long schema;
 	const struct jv *id, *name, *version, *tier, *target, *entry;
-	const struct jv *rootfs, *payload, *runner, *runtimes;
+	const struct jv *rootfs, *payload, *runner, *runtimes, *settings;
+	struct manifest_asset assets[MAX_ASSETS];
+	size_t nassets;
 	int service, runtime;
 };
 
@@ -323,14 +462,14 @@ enum {
 	M_SCHEMA, M_KIND, M_RUNTIME, M_ID, M_NAME, M_CATEGORY, M_VERSION, M_TIER,
 	M_TARGET, M_ENTRY, M_SETTINGS, M_ICON, M_COLOR, M_DESCRIPTION, M_NAMES,
 	M_DESCRIPTIONS, M_MEMORY_TIER, M_ROOTFS, M_CAPABILITIES, M_RUNNER,
-	M_RUNTIMES, M_ARGS, M_PAYLOAD, M_MOUNT_NAMES, M_PLATFORM, M_COUNT
+	M_RUNTIMES, M_ARGS, M_PAYLOAD, M_MOUNT_NAMES, M_PLATFORM, M_ASSETS, M_COUNT
 };
 
 static const char *const m_field[M_COUNT] = {
 	"schema", "kind", "runtime", "id", "name", "category", "version", "tier",
 	"target", "entry", "settings", "icon", "color", "description", "names",
 	"descriptions", "memory_tier", "rootfs", "capabilities", "runner",
-	"runtimes", "args", "payload", "mount_names", "platform",
+	"runtimes", "args", "payload", "mount_names", "platform", "assets",
 };
 
 /* Option<u32> */
@@ -488,6 +627,9 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 		case M_MOUNT_NAMES:
 			ok = string_array(v);
 			break;
+		case M_ASSETS:
+			ok = v->type == JV_NULL || v->type == JV_ARR;
+			break;
 		default:
 			ok = opt_string(v);
 		}
@@ -508,12 +650,108 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 	if (!((schema == 1 && (!kind || jv_eq(kind, "app"))) ||
 	      (schema == 2 && kind && (jv_eq(kind, "app") || jv_eq(kind, "service"))) ||
 	      (schema == 3 && kind && (jv_eq(kind, "app") || jv_eq(kind, "service") ||
-				       jv_eq(kind, "runtime"))))) {
+				       jv_eq(kind, "runtime"))) ||
+	      (schema == 4 && kind && (jv_eq(kind, "app") || jv_eq(kind, "service"))))) {
 		snprintf(why, whylen, "unsupported manifest schema or kind");
 		goto bad;
 	}
 	is_service = kind && jv_eq(kind, "service");
 	is_runtime = kind && jv_eq(kind, "runtime");
+	if (schema < 4 && f[M_ASSETS]) {
+		snprintf(why, whylen, "manifest.json: assets requires schema 4");
+		goto bad;
+	}
+	if (schema == 4) {
+		if (!f[M_ASSETS] || f[M_ASSETS]->type != JV_ARR || f[M_ASSETS]->n == 0) {
+			snprintf(why, whylen, "manifest.json: schema 4 requires non-empty assets");
+			goto bad;
+		}
+		if (f[M_ASSETS]->n > MAX_ASSETS) {
+			snprintf(why, whylen, "manifest.json: at most %d assets allowed", MAX_ASSETS);
+			goto bad;
+		}
+		for (i = 0; i < f[M_ASSETS]->n; i++) {
+			const struct jv *ao = f[M_ASSETS]->items[i];
+			const struct jv *af[4] = { NULL, NULL, NULL, NULL };
+			static const char *const afields[4] = { "name", "mount", "size", "sha256" };
+			size_t ai;
+
+			if (ao->type != JV_OBJ) {
+				snprintf(why, whylen, "manifest.json: assets[%lu] must be an object",
+					 (unsigned long) i);
+				goto bad;
+			}
+			for (ai = 0; ai < ao->n; ai++) {
+				const struct jv *akey = ao->keys[ai], *aval = ao->items[ai];
+				int ak, aok;
+
+				if (!json_is_string(akey)) {
+					snprintf(why, whylen, "manifest.json: invalid key in assets[%lu]",
+						 (unsigned long) i);
+					goto bad;
+				}
+				for (ak = 0; ak < 4; ak++)
+					if (json_key_is(akey, afields[ak]))
+						break;
+				if (ak == 4)
+					continue;
+				if (af[ak]) {
+					snprintf(why, whylen, "manifest.json: duplicate `%s` in assets[%lu]",
+						 afields[ak], (unsigned long) i);
+					goto bad;
+				}
+				af[ak] = aval;
+				switch (ak) {
+				case 0:
+				case 3:
+					aok = json_is_string(aval);
+					break;
+				case 1:
+					aok = opt_string(aval);
+					break;
+				default:
+					aok = aval->type == JV_NUM && aval->numkind == JN_U64;
+				}
+				if (!aok) {
+					snprintf(why, whylen, "manifest.json: invalid `%s` in assets[%lu]",
+						 afields[ak], (unsigned long) i);
+					goto bad;
+				}
+			}
+			if (!af[0] || !af[2] || !af[3]) {
+				snprintf(why, whylen, "manifest.json: assets[%lu] missing required field",
+					 (unsigned long) i);
+				goto bad;
+			}
+			if (!gc_asset_name_ok(af[0]->str, af[0]->len)) {
+				snprintf(why, whylen, "manifest.json: invalid asset name `%s`", af[0]->str);
+				goto bad;
+			}
+			for (j = 0; j < i; j++) {
+				if (jv_eq(m->assets[j].name, af[0]->str)) {
+					snprintf(why, whylen, "manifest.json: duplicate asset name `%s`",
+						 af[0]->str);
+					goto bad;
+				}
+			}
+			if (af[1] && af[1]->type == JV_STR &&
+			    !gc_asset_mount_ok(af[1]->str, af[1]->len)) {
+				snprintf(why, whylen, "manifest.json: invalid asset mount `%s`", af[1]->str);
+				goto bad;
+			}
+			if (!hex_lower(af[3]->str, af[3]->len, 64)) {
+				snprintf(why, whylen, "manifest.json: invalid asset sha256 for `%s`",
+					 af[0]->str);
+				goto bad;
+			}
+			m->assets[i].name = af[0];
+			m->assets[i].mount = (af[1] && af[1]->type == JV_STR && af[1]->len > 0) ?
+					     af[1] : NULL;
+			m->assets[i].size = af[2]->u;
+			m->assets[i].sha256 = af[3];
+		}
+		m->nassets = f[M_ASSETS]->n;
+	}
 	if (f[M_RUNTIME] && f[M_RUNTIME]->type == JV_NUM && f[M_RUNTIME]->u != 1) {
 		snprintf(why, whylen, "unsupported Gizlet runtime %llu", f[M_RUNTIME]->u);
 		goto bad;
@@ -554,7 +792,7 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 			}
 		}
 	}
-	has_runner = schema == 3 && !is_service && !is_runtime &&
+	has_runner = schema >= 3 && !is_service && !is_runtime &&
 		     f[M_RUNNER] && f[M_RUNNER]->type == JV_STR;
 	if (is_runtime) {
 		if (!f[M_ROOTFS] || f[M_ROOTFS]->type != JV_STR || blank(f[M_ROOTFS])) {
@@ -652,6 +890,7 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 		}
 	}
 	m->root = root;
+	m->schema = schema;
 	m->id = f[M_ID];
 	m->name = f[M_NAME];
 	m->version = f[M_VERSION];
@@ -663,6 +902,7 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 	m->payload = (f[M_PAYLOAD] && f[M_PAYLOAD]->type == JV_STR) ? f[M_PAYLOAD] : NULL;
 	m->runner = (f[M_RUNNER] && f[M_RUNNER]->type == JV_STR) ? f[M_RUNNER] : NULL;
 	m->runtimes = f[M_RUNTIMES];
+	m->settings = (f[M_SETTINGS] && f[M_SETTINGS]->type == JV_STR) ? f[M_SETTINGS] : NULL;
 	m->service = is_service;
 	m->runtime = is_runtime;
 	return 0;
@@ -673,41 +913,133 @@ bad:
 
 /* ---- origins.json and pending.json: Origin, Pending ---- */
 
+struct origin_asset {
+	struct jv *name;
+	struct jv *mount;
+	unsigned long long size;
+	struct jv *sha256;
+};
+
 struct origin {
 	struct jv *repo, *category, *version, *tag, *sha256;	/* category NULL: none */
 	int has_rid;
 	unsigned long long rid;
 	int dev;
+	struct origin_asset *assets;
+	size_t nassets;
 	struct jv *other;	/* what a newer launcher wrote, sorted */
 };
 
 static void origin_free(struct origin *o)
 {
+	size_t i;
+
 	json_free(o->repo);
 	json_free(o->category);
 	json_free(o->version);
 	json_free(o->tag);
 	json_free(o->sha256);
+	for (i = 0; i < o->nassets; i++) {
+		json_free(o->assets[i].name);
+		json_free(o->assets[i].mount);
+		json_free(o->assets[i].sha256);
+	}
+	free(o->assets);
 	json_free(o->other);
 	memset(o, 0, sizeof(*o));
 }
 
 static void origin_copy(struct origin *dst, const struct origin *src)
 {
+	size_t i;
+
 	*dst = *src;
 	dst->repo = json_copy(src->repo);
 	dst->category = src->category ? json_copy(src->category) : NULL;
 	dst->version = json_copy(src->version);
 	dst->tag = json_copy(src->tag);
 	dst->sha256 = json_copy(src->sha256);
+	dst->assets = NULL;
+	dst->nassets = src->nassets;
+	if (src->nassets > 0) {
+		dst->assets = gc_xmalloc(src->nassets * sizeof(*dst->assets));
+		for (i = 0; i < src->nassets; i++) {
+			dst->assets[i].name = json_copy(src->assets[i].name);
+			dst->assets[i].mount = json_copy(src->assets[i].mount);
+			dst->assets[i].size = src->assets[i].size;
+			dst->assets[i].sha256 = json_copy(src->assets[i].sha256);
+		}
+	}
 	dst->other = json_copy(src->other);
 }
 
-enum { O_REPO, O_CATEGORY, O_RID, O_VERSION, O_TAG, O_SHA256, O_CHANNEL, O_COUNT };
+enum { O_REPO, O_CATEGORY, O_RID, O_VERSION, O_TAG, O_SHA256, O_CHANNEL, O_ASSETS, O_COUNT };
 
 static const char *const o_field[O_COUNT] = {
-	"repo", "category", "repository_id", "version", "tag", "sha256", "channel",
+	"repo", "category", "repository_id", "version", "tag", "sha256", "channel", "assets",
 };
+
+static int parse_origin_assets(const struct jv *arr, struct origin *o)
+{
+	size_t i, j;
+
+	if (!arr || arr->type == JV_NULL)
+		return 0;
+	if (arr->type != JV_ARR)
+		return -1;
+	if (!arr->n)
+		return 0;
+	o->assets = calloc(arr->n, sizeof(*o->assets));
+	if (!o->assets) {
+		fputs("gizlet-card: out of memory\n", stderr);
+		exit(1);
+	}
+	for (i = 0; i < arr->n; i++) {
+		const struct jv *ao = arr->items[i];
+		const struct jv *af[4] = { NULL, NULL, NULL, NULL };
+		static const char *const afields[4] = { "name", "mount", "size", "sha256" };
+
+		if (ao->type != JV_OBJ)
+			return -1;
+		for (j = 0; j < ao->n; j++) {
+			const struct jv *key = ao->keys[j], *val = ao->items[j];
+			int k, ok;
+
+			if (!json_is_string(key))
+				return -1;
+			for (k = 0; k < 4; k++)
+				if (json_key_is(key, afields[k]))
+					break;
+			if (k == 4)
+				continue;
+			if (af[k])
+				return -1;
+			af[k] = val;
+			switch (k) {
+			case 0:
+			case 3:
+				ok = json_is_string(val);
+				break;
+			case 1:
+				ok = opt_string(val);
+				break;
+			default:
+				ok = val->type == JV_NUM && val->numkind == JN_U64;
+			}
+			if (!ok)
+				return -1;
+		}
+		if (!af[0] || !af[2] || !af[3])
+			return -1;
+		o->assets[o->nassets].name = json_copy(af[0]);
+		o->assets[o->nassets].mount = (af[1] && af[1]->type == JV_STR) ?
+					      json_copy(af[1]) : json_new_string("");
+		o->assets[o->nassets].size = af[2]->u;
+		o->assets[o->nassets].sha256 = json_copy(af[3]);
+		o->nassets++;
+	}
+	return 0;
+}
 
 /* An Origin as serde reads one: every string valid, unknown fields kept. */
 static int parse_origin(const struct jv *v, struct origin *o)
@@ -750,6 +1082,9 @@ static int parse_origin(const struct jv *v, struct origin *o)
 		case O_CHANNEL:
 			ok = json_valid_value(item);
 			break;
+		case O_ASSETS:
+			ok = item->type == JV_NULL || item->type == JV_ARR;
+			break;
 		default:
 			ok = json_is_string(item);
 		}
@@ -757,6 +1092,8 @@ static int parse_origin(const struct jv *v, struct origin *o)
 			goto bad;
 	}
 	if (!f[O_REPO] || !f[O_VERSION] || !f[O_TAG] || !f[O_SHA256])
+		goto bad;
+	if (parse_origin_assets(f[O_ASSETS], o))
 		goto bad;
 	o->repo = json_copy(f[O_REPO]);
 	o->category = f[O_CATEGORY] && f[O_CATEGORY]->type == JV_STR ?
@@ -789,6 +1126,20 @@ static struct jv *origin_value(const struct origin *o)
 	json_push(v, json_new_string("tag"), json_copy(o->tag));
 	json_push(v, json_new_string("sha256"), json_copy(o->sha256));
 	json_push(v, json_new_string("channel"), json_new_string(o->dev ? "dev" : "stable"));
+	if (o->nassets > 0) {
+		struct jv *arr = json_new_array();
+
+		for (i = 0; i < o->nassets; i++) {
+			struct jv *ao = json_new_object(1);
+
+			json_push(ao, json_new_string("name"), json_copy(o->assets[i].name));
+			json_push(ao, json_new_string("mount"), json_copy(o->assets[i].mount));
+			json_push(ao, json_new_string("size"), json_new_u64(o->assets[i].size));
+			json_push(ao, json_new_string("sha256"), json_copy(o->assets[i].sha256));
+			json_push(arr, NULL, ao);
+		}
+		json_push(v, json_new_string("assets"), arr);
+	}
 	for (i = 0; i < o->other->n; i++)
 		json_push(v, json_copy(o->other->keys[i]), json_copy(o->other->items[i]));
 	return v;
@@ -1543,7 +1894,6 @@ struct pkg {
 	struct zentry *e;
 	size_t n;
 	unsigned char (*sha)[32];
-	uint64_t done, total;
 	const char *label;
 };
 
@@ -1557,6 +1907,17 @@ static void pkg_close(struct pkg *pk)
 	memset(pk, 0, sizeof(*pk));
 }
 
+struct req_asset {
+	const char *name;
+	const char *mount;		/* "" when omitted or null */
+	unsigned long long size;
+	char sha[65];			/* lowercase hex */
+	unsigned char digest[32];
+	const char *src;		/* host path, or NULL */
+	const char *inbox;		/* device/inbox filename (.gzla), or NULL */
+	int reuse;
+};
+
 struct req {
 	const char *src, *inbox, *app;
 	unsigned long long size;
@@ -1565,7 +1926,41 @@ struct req {
 	int has_origin, has_rid, has_category, dev, favorite;
 	const char *repo, *category, *tag;
 	unsigned long long rid;
+	struct req_asset assets[MAX_ASSETS];
+	size_t nassets;
 };
+
+struct reused_file {
+	char *rel;			/* path inside .gzla */
+	char *mounted;			/* <mount>/<rel> or <rel> */
+	ext2_ino_t ino;
+	unsigned long long size;
+	unsigned char sha[32];
+};
+
+struct asset_pkg {
+	const struct req_asset *req;
+	int reusing;			/* 1: hard-link on-card files; 0: unpack from pk */
+	struct pkg pk;
+	char *sums_data;		/* CHECKSUMS written to .gizlet/assets/<name>.CHECKSUMS */
+	size_t sums_len;
+	struct reused_file *rfiles;
+	size_t nrfiles;
+};
+
+static void asset_pkg_close(struct asset_pkg *ap)
+{
+	size_t i;
+
+	pkg_close(&ap->pk);
+	free(ap->sums_data);
+	for (i = 0; i < ap->nrfiles; i++) {
+		free(ap->rfiles[i].rel);
+		free(ap->rfiles[i].mounted);
+	}
+	free(ap->rfiles);
+	memset(ap, 0, sizeof(*ap));
+}
 
 static int whole_number(const cJSON *v, unsigned long long *out)
 {
@@ -1601,14 +1996,23 @@ static int inbox_name_ok(const char *s)
 	       !strcmp(s + n - 4, ".gzl");
 }
 
+/* For a companion asset pack in device/inbox/: no folders, no leading dot, .gzla. */
+static int inbox_asset_name_ok(const char *s)
+{
+	size_t n = strlen(s);
+
+	return n > 5 && n <= 255 && s[0] != '.' && !strpbrk(s, "/\\") &&
+	       gc_utf8_valid(s, n) && !strcmp(s + n - 5, ".gzla");
+}
+
 static int parse_install(const cJSON *args, struct req *r)
 {
 	const cJSON *src = cJSON_GetObjectItemCaseSensitive(args, "src");
 	const cJSON *inbox = cJSON_GetObjectItemCaseSensitive(args, "inbox");
 	const cJSON *origin = cJSON_GetObjectItemCaseSensitive(args, "origin");
 	const cJSON *fav = cJSON_GetObjectItemCaseSensitive(args, "favorite");
+	const cJSON *assets = cJSON_GetObjectItemCaseSensitive(args, "assets");
 	const char *sha = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "sha256"));
-	int i;
 
 	memset(r, 0, sizeof(r[0]));
 	if (app_arg(args, &r->app))
@@ -1621,21 +2025,9 @@ static int parse_install(const cJSON *args, struct req *r)
 		return gc_fail("invalid", "%s is not a package's name in device/inbox", r->inbox);
 	if (whole_number(cJSON_GetObjectItemCaseSensitive(args, "size"), &r->size))
 		return gc_fail("invalid", "size must be the package's size in bytes");
-	if (!sha || strlen(sha) != 64)
-		return gc_fail("invalid", "sha256 must be 64 hex digits");
 	/* Either case; the origin records it in lowercase, as the Store does. */
-	for (i = 0; i < 64; i++)
-		r->sha[i] = sha[i] >= 'A' && sha[i] <= 'F' ? sha[i] + 32 : sha[i];
-	r->sha[64] = 0;
-	if (!hex_lower(r->sha, 64, 64))
+	if (parse_hex64(sha, r->sha, r->digest))
 		return gc_fail("invalid", "sha256 must be 64 hex digits");
-	sha = r->sha;
-	for (i = 0; i < 32; i++) {
-		unsigned hi = sha[2 * i] <= '9' ? sha[2 * i] - '0' : sha[2 * i] - 'a' + 10;
-		unsigned lo = sha[2 * i + 1] <= '9' ? sha[2 * i + 1] - '0' : sha[2 * i + 1] - 'a' + 10;
-
-		r->digest[i] = (unsigned char) (hi << 4 | lo);
-	}
 	if (origin && !cJSON_IsNull(origin)) {
 		const char *channel;
 		const cJSON *rid, *cat, *tag;
@@ -1680,60 +2072,127 @@ static int parse_install(const cJSON *args, struct req *r)
 			return gc_fail("invalid", "favorite must be true or false");
 		r->favorite = cJSON_IsTrue(fav);
 	}
+	if (assets && !cJSON_IsNull(assets)) {
+		const cJSON *it;
+		int count;
+
+		if (!cJSON_IsArray(assets))
+			return gc_fail("invalid", "assets must be an array");
+		count = cJSON_GetArraySize(assets);
+		if (count > MAX_ASSETS)
+			return gc_fail("invalid", "at most %d assets are allowed", MAX_ASSETS);
+		cJSON_ArrayForEach(it, assets) {
+			struct req_asset *a = &r->assets[r->nassets];
+			const cJSON *v_mount, *v_src, *v_inbox, *v_reuse;
+			const char *aname, *asha;
+			size_t j;
+
+			if (!cJSON_IsObject(it))
+				return gc_fail("invalid", "each asset must be an object");
+			aname = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(it, "name"));
+			if (!aname || !gc_asset_name_ok(aname, strlen(aname)))
+				return gc_fail("invalid", "invalid asset name %s", aname ? aname : "(none)");
+			for (j = 0; j < r->nassets; j++)
+				if (!strcmp(r->assets[j].name, aname))
+					return gc_fail("invalid", "duplicate asset name %s", aname);
+			a->name = aname;
+			v_mount = cJSON_GetObjectItemCaseSensitive(it, "mount");
+			if (!v_mount || cJSON_IsNull(v_mount)) {
+				a->mount = "";
+			} else if (!cJSON_IsString(v_mount) ||
+				   !gc_asset_mount_ok(v_mount->valuestring, strlen(v_mount->valuestring))) {
+				return gc_fail("invalid", "asset %s has an invalid mount path", aname);
+			} else {
+				a->mount = v_mount->valuestring;
+			}
+			if (whole_number(cJSON_GetObjectItemCaseSensitive(it, "size"), &a->size))
+				return gc_fail("invalid", "asset %s: size must be a whole number", aname);
+			asha = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(it, "sha256"));
+			if (parse_hex64(asha, a->sha, a->digest))
+				return gc_fail("invalid", "asset %s: sha256 must be 64 hex digits", aname);
+			v_src = cJSON_GetObjectItemCaseSensitive(it, "src");
+			if (v_src && !cJSON_IsNull(v_src)) {
+				if (!cJSON_IsString(v_src) || !v_src->valuestring[0])
+					return gc_fail("invalid", "asset %s: bad src", aname);
+				a->src = v_src->valuestring;
+			}
+			v_inbox = cJSON_GetObjectItemCaseSensitive(it, "inbox");
+			if (v_inbox && !cJSON_IsNull(v_inbox)) {
+				if (!cJSON_IsString(v_inbox) || !inbox_asset_name_ok(v_inbox->valuestring))
+					return gc_fail("invalid", "asset %s: bad inbox filename", aname);
+				a->inbox = v_inbox->valuestring;
+			}
+			v_reuse = cJSON_GetObjectItemCaseSensitive(it, "reuse");
+			if (v_reuse && !cJSON_IsNull(v_reuse)) {
+				if (!cJSON_IsBool(v_reuse))
+					return gc_fail("invalid", "asset %s: reuse must be true or false", aname);
+				a->reuse = cJSON_IsTrue(v_reuse);
+			}
+			if (a->src && a->inbox)
+				return gc_fail("invalid", "asset %s cannot specify both src and inbox", aname);
+			if (!a->src && !a->inbox && !a->reuse)
+				return gc_fail("invalid", "asset %s must specify src, inbox, or reuse", aname);
+			r->nassets++;
+		}
+	}
 	return 0;
 }
 
-/* Opens the package, checks its size and SHA-256 (as the inbox does). */
-static int open_package(const struct dirs *d, const struct req *r, struct pkg *pk)
+/* Opens an archive (.gzl or .gzla) from host src or device/inbox/, checks its
+ * size and SHA-256 (as the inbox does). */
+static int open_archive(const struct dirs *d, const char *src, const char *inbox_name,
+			unsigned long long size, const unsigned char expect[32],
+			struct pkg *pk, uint64_t *prog_done, uint64_t *prog_total)
 {
 	unsigned char *buf, digest[32];
 	struct sha256 sha;
 	unsigned long long off = 0;
 	int rc = 0;
 
-	if (r->src) {
+	if (src) {
 		struct host_stat st;
 
-		if (host_lstat(r->src, &st))
-			return host_fail("reading", r->src);
+		if (host_lstat(src, &st))
+			return host_fail("reading", src);
 		if (st.type != HOST_FILE)
-			return gc_fail("invalid", "%s is not a regular file", r->src);
-		if (st.size != r->size)
-			return gc_fail("checksum", "%s has %llu bytes, not %llu", r->src, st.size, r->size);
-		pk->host = host_open_read(r->src);
+			return gc_fail("invalid", "%s is not a regular file", src);
+		if (st.size != size)
+			return gc_fail("checksum", "%s has %llu bytes, not %llu", src, st.size, size);
+		pk->host = host_open_read(src);
 		if (!pk->host)
-			return host_fail("opening", r->src);
+			return host_fail("opening", src);
 		pk->src.pread = host_pread;
 		pk->src.priv = pk->host;
-		pk->label = host_basename(r->src);
+		pk->label = host_basename(src);
 	} else {
 		struct ext2_inode_large inode;
 		ext2_ino_t inbox, ino;
 
 		if (subdir(d->device, "inbox", &inbox))
 			return -1;
-		rc = look(inbox, r->inbox, &ino, &inode);
+		rc = look(inbox, inbox_name, &ino, &inode);
 		if (rc < 0)
 			return -1;
 		if (rc)
-			return gc_fail("not_found", "%s is not in device/inbox", r->inbox);
+			return gc_fail("not_found", "%s is not in device/inbox", inbox_name);
 		if (!LINUX_S_ISREG(inode.i_mode))
-			return gc_fail("invalid", "device/inbox/%s is not a file", r->inbox);
-		if (EXT2_I_SIZE(&inode) != r->size)
+			return gc_fail("invalid", "device/inbox/%s is not a file", inbox_name);
+		if (EXT2_I_SIZE(&inode) != size)
 			return gc_fail("checksum", "device/inbox/%s has %llu bytes, not %llu",
-				       r->inbox, (unsigned long long) EXT2_I_SIZE(&inode), r->size);
+				       inbox_name, (unsigned long long) EXT2_I_SIZE(&inode), size);
 		if (fsx_reader_open(ino, &pk->reader))
 			return -1;
 		pk->src.pread = fsx_reader_pread;
 		pk->src.priv = pk->reader;
-		pk->label = r->inbox;
+		pk->label = inbox_name;
 	}
-	pk->src.size = r->size;
-	pk->total = r->size * 3;
+	pk->src.size = size;
+	if (*prog_done + size > *prog_total)
+		*prog_total = *prog_done + size;
 	sha256_init(&sha);
 	buf = gc_xmalloc(1u << 20);
-	while (off < r->size && !rc) {
-		size_t want = r->size - off < (1u << 20) ? (size_t) (r->size - off) : (1u << 20), got;
+	while (off < size && !rc) {
+		size_t want = size - off < (1u << 20) ? (size_t) (size - off) : (1u << 20), got;
 
 		if (gc_check_stop() || pk->src.pread(pk->src.priv, off, buf, want, &got)) {
 			rc = -1;
@@ -1742,15 +2201,15 @@ static int open_package(const struct dirs *d, const struct req *r, struct pkg *p
 		} else {
 			sha256_update(&sha, buf, got);
 			off += got;
-			pk->done += got;
-			gc_progress(pk->done, pk->total, pk->label);
+			*prog_done += got;
+			gc_progress(*prog_done, *prog_total, pk->label);
 		}
 	}
 	free(buf);
 	if (rc)
 		return -1;
 	sha256_final(&sha, digest);
-	if (memcmp(digest, r->digest, 32))
+	if (memcmp(digest, expect, 32))
 		return gc_fail("checksum", "%s does not match its SHA-256", pk->label);
 	return 0;
 }
@@ -1933,7 +2392,7 @@ struct scan {
 
 struct hashing {
 	struct sha256 sha;
-	struct pkg *pk;
+	uint64_t *done, *total;
 	const char *label;
 	struct grab *grab;
 	struct elf *elf;
@@ -1948,8 +2407,8 @@ static int hash_cb(void *priv, const unsigned char *data, size_t len)
 		grab_cb(h->grab, data, len);
 	if (h->elf)
 		elf_cb(h->elf, data, len);
-	h->pk->done += len;
-	gc_progress(h->pk->done, h->pk->total, h->label);
+	*h->done += len;
+	gc_progress(*h->done, *h->total, h->label);
 	return 0;
 }
 
@@ -2091,14 +2550,43 @@ static int verify_checksums(struct pkg *pk, const char *text, size_t len)
 	return rc;
 }
 
+static int check_manifest_assets_req(const struct manifest *m, const struct req *r)
+{
+	size_t i;
+
+	if (m->schema < 4) {
+		if (r->nassets > 0)
+			return gc_fail("invalid", "assets were supplied for a non-split package");
+		return 0;
+	}
+	if (r->nassets != m->nassets)
+		return gc_fail("invalid", "manifest.json declares %lu assets, but %lu were supplied",
+			       (unsigned long) m->nassets, (unsigned long) r->nassets);
+	for (i = 0; i < m->nassets; i++) {
+		const char *mmount = m->assets[i].mount ? m->assets[i].mount->str : "";
+
+		if (!jv_eq(m->assets[i].name, r->assets[i].name) ||
+		    strcmp(mmount, r->assets[i].mount))
+			return gc_fail("invalid", "asset %lu (%s) does not match manifest.json",
+				       (unsigned long) i, r->assets[i].name);
+		if (m->assets[i].size != r->assets[i].size ||
+		    !jv_eq(m->assets[i].sha256, r->assets[i].sha))
+			return gc_fail("checksum", "asset %s size or sha256 does not match manifest.json",
+				       r->assets[i].name);
+	}
+	return 0;
+}
+
 /*
  * Pass one: everything unpack checks, before anything is written. Each
  * file is inflated and hashed; CHECKSUMS, manifest.json and the entry are
  * checked as unpack and install_staged check them once unpacked.
  */
-static int scan_package(struct pkg *pk, struct manifest *m, struct scan *sc)
+static int scan_package(struct pkg *pk, struct manifest *m, struct scan *sc,
+			uint64_t *prog_done, uint64_t *prog_total,
+			unsigned long long extra_zip_bytes)
 {
-	unsigned long long total = 0, got;
+	unsigned long long total = 0, got, limit;
 	struct grab sums = { NULL, 0, 0 }, mani = { NULL, 0, 0 };
 	struct manifest strict;
 	struct elf elf;
@@ -2108,10 +2596,15 @@ static int scan_package(struct pkg *pk, struct manifest *m, struct scan *sc)
 
 	memset(sc, 0, sizeof(*sc));
 	memset(&elf, 0, sizeof(elf));
-	for (i = 0; i < pk->n; i++)
+	limit = m->schema == 4 ? MAX_SPLIT_TOTAL_BYTES : MAX_TOTAL_BYTES;
+	for (i = 0; i < pk->n; i++) {
+		if (pk->e[i].size > limit - total)
+			return gc_fail("invalid", "%s is larger than %s unpacked", pk->label,
+				       m->schema == 4 ? "4 GiB" : "8 GiB");
 		total += pk->e[i].size;
-	if (total > MAX_TOTAL_BYTES)
-		return gc_fail("invalid", "%s is larger than 8 GiB unpacked", pk->label);
+		if (m->schema == 4 && is_gizlet_path(pk->e[i].name))
+			return gc_fail("invalid", "%s may not write to .gizlet/", pk->label);
+	}
 	ci = find_file(pk, CHECKSUMS, strlen(CHECKSUMS));
 	if (ci == (size_t) -1)
 		return gc_fail("invalid", "%s has no CHECKSUMS", pk->label);
@@ -2128,7 +2621,7 @@ static int scan_package(struct pkg *pk, struct manifest *m, struct scan *sc)
 	for (total = 0, i = 0; i < pk->n; i++)
 		if (!pk->e[i].dir)
 			total += pk->e[i].size;
-	pk->total = pk->done + 2 * total;
+	*prog_total = *prog_done + 2 * total + extra_zip_bytes;
 	sums.max = (size_t) pk->e[ci].size;
 	sums.data = gc_xmalloc(sums.max + 1);
 	mani.max = (size_t) pk->e[mi].size;
@@ -2140,7 +2633,8 @@ static int scan_package(struct pkg *pk, struct manifest *m, struct scan *sc)
 			continue;
 		memset(&h, 0, sizeof(h));
 		sha256_init(&h.sha);
-		h.pk = pk;
+		h.done = prog_done;
+		h.total = prog_total;
 		h.label = pk->e[i].name;
 		h.grab = i == ci ? &sums : i == mi ? &mani : NULL;
 		if (i == ei && musl) {
@@ -2170,6 +2664,7 @@ static int scan_package(struct pkg *pk, struct manifest *m, struct scan *sc)
 	}
 	manifest_free(m);
 	*m = strict;
+	ei = (m->entry && m->entry->len) ? find_file(pk, m->entry->str, m->entry->len) : (size_t) -1;
 	if (m->rootfs && find_file(pk, m->rootfs->str, m->rootfs->len) == (size_t) -1) {
 		gc_fail("invalid", "%s's root filesystem (rootfs) %s is not a file in the package",
 			m->id->str, m->rootfs->str);
@@ -2180,7 +2675,16 @@ static int scan_package(struct pkg *pk, struct manifest *m, struct scan *sc)
 			m->id->str, m->payload->str);
 		goto out;
 	}
-	if (m->entry && m->entry->len && !m->runtime && !m->payload && ei == (size_t) -1) {
+	if (m->schema == 4 && m->settings &&
+	    find_file(pk, m->settings->str, m->settings->len) == (size_t) -1) {
+		gc_fail("invalid", "%s's settings %s is not a file in the code package",
+			m->id->str, m->settings->str);
+		goto out;
+	}
+	/* Native binary entry (no runner) must always live in the code .gzl.
+	 * For schema 4 with a runner and no payload, entry may live in a mounted .gzla. */
+	if (m->entry && m->entry->len && !m->runtime && !m->payload &&
+	    !(m->schema == 4 && m->runner) && ei == (size_t) -1) {
 		gc_fail("invalid", "%s has no entry file %s", pk->label, m->entry->str);
 		goto out;
 	}
@@ -2195,6 +2699,632 @@ out:
 	free(elf.table);
 	free(sums.data);
 	free(mani.data);
+	return rc;
+}
+
+/* ---- Schema 4 companion .gzla scanning, reuse and layout verification ---- */
+
+static int parse_asset_json(const char *text, size_t len, const char *want_id,
+			    const char *want_name, const char *want_mount,
+			    char *why, size_t whylen)
+{
+	static const char *const fields[4] = { "schema", "id", "name", "mount" };
+	const struct jv *f[4] = { NULL, NULL, NULL, NULL };
+	struct jv *root;
+	const char *mount;
+	size_t i;
+
+	root = json_parse(text, len, why, whylen);
+	if (!root)
+		return -1;
+	if (root->type != JV_OBJ) {
+		snprintf(why, whylen, "asset.json must be a JSON object");
+		goto bad;
+	}
+	for (i = 0; i < root->n; i++) {
+		const struct jv *key = root->keys[i], *v = root->items[i];
+		int k, ok;
+
+		if (!json_is_string(key)) {
+			snprintf(why, whylen, "asset.json: invalid key");
+			goto bad;
+		}
+		if (json_key_is(key, "version") || json_key_is(key, "target") ||
+		    json_key_is(key, "tier")) {
+			snprintf(why, whylen, "asset.json must not contain `%s`", key->str);
+			goto bad;
+		}
+		for (k = 0; k < 4; k++)
+			if (json_key_is(key, fields[k]))
+				break;
+		if (k == 4)
+			continue;
+		if (f[k]) {
+			snprintf(why, whylen, "asset.json: duplicate field `%s`", fields[k]);
+			goto bad;
+		}
+		f[k] = v;
+		switch (k) {
+		case 0:
+			ok = v->type == JV_NUM && v->numkind == JN_U64;
+			break;
+		case 3:
+			ok = opt_string(v);
+			break;
+		default:
+			ok = json_is_string(v);
+		}
+		if (!ok) {
+			snprintf(why, whylen, "asset.json: invalid type for `%s`", fields[k]);
+			goto bad;
+		}
+	}
+	if (!f[0] || f[0]->u != 1) {
+		snprintf(why, whylen, "asset.json: schema must be 1");
+		goto bad;
+	}
+	if (!f[1] || !jv_eq(f[1], want_id)) {
+		snprintf(why, whylen, "asset.json: id does not match %s", want_id);
+		goto bad;
+	}
+	if (!f[2] || !jv_eq(f[2], want_name)) {
+		snprintf(why, whylen, "asset.json: name does not match %s", want_name);
+		goto bad;
+	}
+	mount = (f[3] && f[3]->type == JV_STR) ? f[3]->str : "";
+	if (!gc_asset_mount_ok(mount, strlen(mount)) || strcmp(mount, want_mount)) {
+		snprintf(why, whylen, "asset.json: mount `%s` does not match `%s`", mount, want_mount);
+		goto bad;
+	}
+	json_free(root);
+	return 0;
+bad:
+	json_free(root);
+	return -1;
+}
+
+static int is_asset_meta_file(const struct zentry *e)
+{
+	return !e->dir && (!strcmp(e->name, ASSET_META) || !strcmp(e->name, CHECKSUMS));
+}
+
+/* Pass one for a companion .gzla archive: validates entries, CHECKSUMS and asset.json. */
+static int scan_asset(struct asset_pkg *ap, const char *app_id,
+		      uint64_t *prog_done, uint64_t *prog_total)
+{
+	struct pkg *pk = &ap->pk;
+	struct grab sums = { NULL, 0, 0 }, aj = { NULL, 0, 0 };
+	unsigned long long total = 0, got;
+	char why[256];
+	size_t i, ci, ai;
+	int rc = -1;
+
+	for (i = 0; i < pk->n; i++) {
+		char *mp;
+
+		if (has_manifest_basename(pk->e[i].name))
+			return gc_fail("invalid", "%s: asset pack may not contain manifest.json",
+				       pk->label);
+		if (is_gizlet_path(pk->e[i].name))
+			return gc_fail("invalid", "%s: asset pack may not write to .gizlet/",
+				       pk->label);
+		mp = mount_join(ap->req->mount, pk->e[i].name);
+		if (is_gizlet_path(mp)) {
+			free(mp);
+			return gc_fail("invalid", "%s: asset pack may not write to .gizlet/",
+				       pk->label);
+		}
+		free(mp);
+		if (pk->e[i].size > MAX_SPLIT_TOTAL_BYTES - total)
+			return gc_fail("invalid", "%s is larger than 4 GiB unpacked", pk->label);
+		total += pk->e[i].size;
+	}
+	ai = find_file(pk, ASSET_META, strlen(ASSET_META));
+	if (ai == (size_t) -1)
+		return gc_fail("invalid", "%s has no asset.json", pk->label);
+	if (pk->e[ai].size > MAX_MANIFEST_BYTES)
+		return gc_fail("invalid", "%s has an asset.json larger than 64 KiB", pk->label);
+	ci = find_file(pk, CHECKSUMS, strlen(CHECKSUMS));
+	if (ci == (size_t) -1)
+		return gc_fail("invalid", "%s has no CHECKSUMS", pk->label);
+	if (pk->e[ci].size > MAX_CHECKSUMS_BYTES)
+		return gc_fail("invalid", "%s has a CHECKSUMS larger than 4 MiB", pk->label);
+	pk->sha = calloc(pk->n ? pk->n : 1, 32);
+	if (!pk->sha) {
+		fputs("gizlet-card: out of memory\n", stderr);
+		exit(1);
+	}
+	for (total = 0, i = 0; i < pk->n; i++)
+		if (!pk->e[i].dir)
+			total += pk->e[i].size;
+	if (*prog_done + 2 * total > *prog_total)
+		*prog_total = *prog_done + 2 * total;
+	sums.max = (size_t) pk->e[ci].size;
+	sums.data = gc_xmalloc(sums.max + 1);
+	aj.max = (size_t) pk->e[ai].size;
+	aj.data = gc_xmalloc(aj.max + 1);
+	for (i = 0; i < pk->n; i++) {
+		struct hashing h;
+
+		if (pk->e[i].dir)
+			continue;
+		memset(&h, 0, sizeof(h));
+		sha256_init(&h.sha);
+		h.done = prog_done;
+		h.total = prog_total;
+		h.label = pk->e[i].name;
+		h.grab = i == ci ? &sums : i == ai ? &aj : NULL;
+		if (read_entry(pk, &pk->e[i], 1, hash_cb, &h, &got))
+			goto out;
+		if (got != pk->e[i].size) {
+			gc_fail("checksum", "%s: %s has the wrong size", pk->label, pk->e[i].name);
+			goto out;
+		}
+		sha256_final(&h.sha, pk->sha[i]);
+	}
+	if (verify_checksums(pk, (const char *) sums.data, sums.len))
+		goto out;
+	if (!rust_utf8_ok(aj.data, aj.len)) {
+		gc_fail("invalid", "%s: asset.json is not UTF-8", pk->label);
+		goto out;
+	}
+	if (parse_asset_json((const char *) aj.data, aj.len, app_id, ap->req->name,
+			     ap->req->mount, why, sizeof(why))) {
+		gc_fail("invalid", "%s: %s", pk->label, why);
+		goto out;
+	}
+	sums.data[sums.len] = 0;
+	ap->sums_data = (char *) sums.data;
+	ap->sums_len = sums.len;
+	sums.data = NULL;
+	rc = 0;
+out:
+	free(sums.data);
+	free(aj.data);
+	return rc;
+}
+
+static int manifest_has_asset(const struct manifest *m, const struct req_asset *ra)
+{
+	size_t i;
+
+	if (!m || m->schema != 4)
+		return 0;
+	for (i = 0; i < m->nassets; i++) {
+		const char *mm = m->assets[i].mount ? m->assets[i].mount->str : "";
+
+		if (jv_eq(m->assets[i].name, ra->name) && !strcmp(mm, ra->mount) &&
+		    m->assets[i].size == ra->size && jv_eq(m->assets[i].sha256, ra->sha))
+			return 1;
+	}
+	return 0;
+}
+
+static int origin_has_asset(const struct origin *o, const struct req_asset *ra)
+{
+	size_t i;
+
+	if (!o)
+		return 0;
+	for (i = 0; i < o->nassets; i++) {
+		const char *om = o->assets[i].mount ? o->assets[i].mount->str : "";
+
+		if (jv_eq(o->assets[i].name, ra->name) && !strcmp(om, ra->mount) &&
+		    o->assets[i].size == ra->size && jv_eq(o->assets[i].sha256, ra->sha))
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * Verifies an installed asset on the card for zero-block-rewrite reuse.
+ * Returns: 0 on success (populates ap->rfiles and ap->sums_data),
+ *          1 when reuse is invalid (fills why; caller may fall back or fail),
+ *         -2 on interruption or fatal filesystem error (gc_err set).
+ */
+static int try_reuse_asset(const struct req_asset *ra, ext2_ino_t old_app_ino,
+			   const struct manifest *old_mf, const struct origins *origins,
+			   const char *app_id, struct asset_pkg *ap,
+			   uint64_t *prog_done, uint64_t *prog_total,
+			   char *why, size_t whylen)
+{
+	ext2_ino_t giz_dir = 0, assets_dir = 0;
+	char *cname = NULL, *sums_data = NULL;
+	size_t sums_len = 0, pos = 0, n, i, cap = 0, nrfiles = 0;
+	struct reused_file *rfiles = NULL;
+	struct pathset seen = { NULL, 0, 0 };
+	unsigned long long reused_bytes = 0;
+	const char *line;
+	int saw_asset_json = 0, rc;
+	long oidx;
+
+	if (!old_app_ino || !old_mf) {
+		snprintf(why, whylen, "app is not installed");
+		return 1;
+	}
+	if (!manifest_has_asset(old_mf, ra)) {
+		snprintf(why, whylen, "installed manifest does not match asset %s", ra->name);
+		return 1;
+	}
+	oidx = origins_find(origins, app_id);
+	if (oidx >= 0 && !origin_has_asset(&origins->o[oidx], ra)) {
+		snprintf(why, whylen, "installed origin does not match asset %s", ra->name);
+		return 1;
+	}
+	if (subdir(old_app_ino, ".gizlet", &giz_dir))
+		return -2;
+	if (!giz_dir) {
+		snprintf(why, whylen, "missing .gizlet directory");
+		return 1;
+	}
+	if (subdir(giz_dir, "assets", &assets_dir))
+		return -2;
+	if (!assets_dir) {
+		snprintf(why, whylen, "missing .gizlet/assets directory");
+		return 1;
+	}
+	cname = concat3(ra->name, ".", CHECKSUMS);
+	rc = read_text(assets_dir, cname, MAX_CHECKSUMS_BYTES, 1, &sums_data, &sums_len);
+	free(cname);
+	if (rc < 0)
+		return -2;
+	if (rc > 0) {
+		snprintf(why, whylen, "missing or unreadable .gizlet/assets/%s.CHECKSUMS", ra->name);
+		return 1;
+	}
+
+	/* Pass A: parse CHECKSUMS lines and stat every target file on the card. */
+	while (next_line(sums_data, sums_len, &pos, &line, &n)) {
+		const char *sep = NULL, *rel_p;
+		size_t tl, sl, rl;
+		char hexbuf[65], *rel = NULL, *mounted = NULL;
+		unsigned char digest[32];
+		ext2_ino_t fino;
+		struct ext2_inode_large finode;
+		unsigned long long fsize;
+
+		rust_trim(line, n, &tl);
+		if (!tl)
+			continue;
+		for (i = 0; i + 1 < n; i++)
+			if (line[i] == ' ' && line[i + 1] == ' ') {
+				sep = line + i;
+				break;
+			}
+		if (!sep) {
+			snprintf(why, whylen, "malformed CHECKSUMS line");
+			goto invalid;
+		}
+		sl = (size_t) (sep - line);
+		if (sl != 64) {
+			snprintf(why, whylen, "bad sha256 length in CHECKSUMS");
+			goto invalid;
+		}
+		memcpy(hexbuf, line, 64);
+		hexbuf[64] = 0;
+		if (parse_hex64(hexbuf, hexbuf, digest)) {
+			snprintf(why, whylen, "invalid hex digest in CHECKSUMS");
+			goto invalid;
+		}
+		rel_p = sep + 2;
+		rl = n - sl - 2;
+		if (!rl || memchr(rel_p, 0, rl)) {
+			snprintf(why, whylen, "invalid path in CHECKSUMS");
+			goto invalid;
+		}
+		rel = gc_xmalloc(rl + 1);
+		memcpy(rel, rel_p, rl);
+		rel[rl] = 0;
+		if (zip_name_problem(rel) != NULL || has_manifest_basename(rel) ||
+		    is_gizlet_path(rel) || !strcmp(rel, CHECKSUMS)) {
+			free(rel);
+			snprintf(why, whylen, "forbidden path in CHECKSUMS");
+			goto invalid;
+		}
+		if (!pathset_insert(&seen, rust_lowercase(rel))) {
+			free(rel);
+			snprintf(why, whylen, "duplicate entry in CHECKSUMS");
+			goto invalid;
+		}
+		if (!strcmp(rel, ASSET_META)) {
+			saw_asset_json = 1;
+			free(rel);
+			continue;
+		}
+		mounted = mount_join(ra->mount, rel);
+		if (is_gizlet_path(mounted)) {
+			free(rel);
+			free(mounted);
+			snprintf(why, whylen, "forbidden mounted path in CHECKSUMS");
+			goto invalid;
+		}
+		if (fsx_walk_from(old_app_ino, mounted, &fino)) {
+			gc_clear_error();
+			snprintf(why, whylen, "missing file %s", mounted);
+			free(rel);
+			free(mounted);
+			goto invalid;
+		}
+		if (fsx_read_inode(fino, &finode)) {
+			gc_clear_error();
+			snprintf(why, whylen, "cannot read inode for %s", mounted);
+			free(rel);
+			free(mounted);
+			goto invalid;
+		}
+		if (!LINUX_S_ISREG(finode.i_mode)) {
+			snprintf(why, whylen, "%s is not a regular file", mounted);
+			free(rel);
+			free(mounted);
+			goto invalid;
+		}
+		if (finode.i_links_count < 1 || finode.i_links_count >= EXT2_LINK_MAX) {
+			snprintf(why, whylen, "%s link count %u exceeds limit",
+				 mounted, (unsigned) finode.i_links_count);
+			free(rel);
+			free(mounted);
+			goto invalid;
+		}
+		fsize = EXT2_I_SIZE(&finode);
+		if (nrfiles >= MAX_COMBINED_ENTRIES || fsize > MAX_SPLIT_TOTAL_BYTES - reused_bytes) {
+			snprintf(why, whylen, "reused asset exceeds size or entry limits");
+			free(rel);
+			free(mounted);
+			goto invalid;
+		}
+		reused_bytes += fsize;
+		if (nrfiles == cap) {
+			cap = cap ? cap * 2 : 32;
+			rfiles = realloc(rfiles, cap * sizeof(*rfiles));
+			if (!rfiles) {
+				fputs("gizlet-card: out of memory\n", stderr);
+				exit(1);
+			}
+		}
+		rfiles[nrfiles].rel = rel;
+		rfiles[nrfiles].mounted = mounted;
+		rfiles[nrfiles].ino = fino;
+		rfiles[nrfiles].size = fsize;
+		memcpy(rfiles[nrfiles].sha, digest, 32);
+		nrfiles++;
+	}
+	if (!saw_asset_json) {
+		snprintf(why, whylen, "CHECKSUMS does not list asset.json");
+		goto invalid;
+	}
+
+	/* Pass B: verify every on-card file's SHA-256 via fsx_hash(). */
+	if (*prog_done + reused_bytes > *prog_total)
+		*prog_total = *prog_done + reused_bytes;
+	for (i = 0; i < nrfiles; i++) {
+		unsigned char actual[32];
+		unsigned long long actual_size;
+
+		if (fsx_hash(rfiles[i].ino, actual, &actual_size, prog_done, *prog_total,
+			     rfiles[i].mounted)) {
+			if (gc_err.code && !strcmp(gc_err.code, "interrupted")) {
+				rc = -2;
+				goto fail_out;
+			}
+			gc_clear_error();
+			snprintf(why, whylen, "failed reading %s", rfiles[i].mounted);
+			goto invalid;
+		}
+		if (actual_size != rfiles[i].size || memcmp(actual, rfiles[i].sha, 32)) {
+			snprintf(why, whylen, "%s failed SHA-256 verification", rfiles[i].mounted);
+			goto invalid;
+		}
+	}
+
+	pathset_free(&seen);
+	ap->sums_data = sums_data;
+	ap->sums_len = sums_len;
+	ap->rfiles = rfiles;
+	ap->nrfiles = nrfiles;
+	ap->reusing = 1;
+	return 0;
+
+invalid:
+	rc = 1;
+fail_out:
+	pathset_free(&seen);
+	free(sums_data);
+	for (i = 0; i < nrfiles; i++) {
+		free(rfiles[i].rel);
+		free(rfiles[i].mounted);
+	}
+	free(rfiles);
+	return rc;
+}
+
+static void add_dir_prefixes(struct pathset *da, struct pathset *dr, struct pathset *de,
+			     const char *path, int include_self)
+{
+	const char *p;
+
+	for (p = path; ; p++) {
+		if (*p == '/' || (!*p && include_self)) {
+			size_t len = (size_t) (p - path);
+
+			if (len > 0) {
+				char *sub = gc_xmalloc(len + 1);
+
+				memcpy(sub, path, len);
+				sub[len] = 0;
+				pathset_insert(da, ascii_lower_str(sub));
+				pathset_insert(dr, rust_lowercase(sub));
+				pathset_insert(de, sub);
+			}
+		}
+		if (!*p)
+			break;
+	}
+}
+
+/*
+ * Global Schema 4 checks across code .gzl and all companion .gzla packs:
+ * combined entry count <= 20,000, combined unpacked bytes <= 4 GiB,
+ * pairwise path disjointness (file-file and file-dir, case-insensitive),
+ * runner entry resolution, and exact space/file accounting.
+ */
+static int verify_split_layout(const struct pkg *pk, const struct manifest *m,
+			       const struct asset_pkg *aps, size_t naps, struct scan *sc)
+{
+	struct pathset files_r = { NULL, 0, 0 }, files_a = { NULL, 0, 0 };
+	struct pathset dirs_a = { NULL, 0, 0 }, dirs_r = { NULL, 0, 0 }, dirs_e = { NULL, 0, 0 };
+	unsigned long long total_entries = pk->n, total_unpacked = 0;
+	int entry_found = 0, rc = -1;
+	size_t i, j;
+
+	/* Combined limits: entries <= 20,000, unpacked <= 4 GiB. */
+	for (i = 0; i < pk->n; i++) {
+		if (!pk->e[i].dir) {
+			if (pk->e[i].size > MAX_SPLIT_TOTAL_BYTES - total_unpacked) {
+				gc_fail("invalid", "combined package is larger than 4 GiB unpacked");
+				goto out;
+			}
+			total_unpacked += pk->e[i].size;
+		}
+	}
+	for (i = 0; i < naps; i++) {
+		unsigned long long aentries = aps[i].reusing ? aps[i].nrfiles + 2 : aps[i].pk.n;
+
+		if (aentries > MAX_COMBINED_ENTRIES || total_entries > MAX_COMBINED_ENTRIES - aentries) {
+			gc_fail("invalid", "combined package has more than %d entries",
+				MAX_COMBINED_ENTRIES);
+			goto out;
+		}
+		total_entries += aentries;
+		if (aps[i].reusing) {
+			if (aps[i].sums_len > MAX_SPLIT_TOTAL_BYTES - total_unpacked) {
+				gc_fail("invalid", "combined package is larger than 4 GiB unpacked");
+				goto out;
+			}
+			total_unpacked += aps[i].sums_len;
+			for (j = 0; j < aps[i].nrfiles; j++) {
+				if (aps[i].rfiles[j].size > MAX_SPLIT_TOTAL_BYTES - total_unpacked) {
+					gc_fail("invalid", "combined package is larger than 4 GiB unpacked");
+					goto out;
+				}
+				total_unpacked += aps[i].rfiles[j].size;
+			}
+		} else {
+			for (j = 0; j < aps[i].pk.n; j++) {
+				if (!aps[i].pk.e[j].dir) {
+					if (aps[i].pk.e[j].size > MAX_SPLIT_TOTAL_BYTES - total_unpacked) {
+						gc_fail("invalid", "combined package is larger than 4 GiB unpacked");
+						goto out;
+					}
+					total_unpacked += aps[i].pk.e[j].size;
+				}
+			}
+		}
+	}
+
+	/* Reserve .gizlet/assets for archived asset CHECKSUMS files. */
+	add_dir_prefixes(&dirs_a, &dirs_r, &dirs_e, ".gizlet/assets", 1);
+
+	/* Seed occupied sets with code .gzl entries. */
+	for (i = 0; i < pk->n; i++) {
+		const struct zentry *e = &pk->e[i];
+
+		if (e->dir) {
+			add_dir_prefixes(&dirs_a, &dirs_r, &dirs_e, e->name, 1);
+		} else {
+			if (!pathset_insert(&files_r, rust_lowercase(e->name))) {
+				gc_fail("invalid", "path collision: \"%s\" appears twice", e->name);
+				goto out;
+			}
+			pathset_insert(&files_a, ascii_lower_str(e->name));
+			add_dir_prefixes(&dirs_a, &dirs_r, &dirs_e, e->name, 0);
+			if (m->entry && jv_eq(m->entry, e->name))
+				entry_found = 1;
+		}
+	}
+
+	/* Add every mounted asset's files and folders, checking disjointness. */
+	for (i = 0; i < naps; i++) {
+		const struct asset_pkg *ap = &aps[i];
+
+		if (ap->req->mount[0])
+			add_dir_prefixes(&dirs_a, &dirs_r, &dirs_e, ap->req->mount, 1);
+		if (ap->reusing) {
+			for (j = 0; j < ap->nrfiles; j++) {
+				const char *mp = ap->rfiles[j].mounted;
+
+				if (!pathset_insert(&files_r, rust_lowercase(mp))) {
+					gc_fail("invalid", "path collision across packages: \"%s\"", mp);
+					goto out;
+				}
+				pathset_insert(&files_a, ascii_lower_str(mp));
+				add_dir_prefixes(&dirs_a, &dirs_r, &dirs_e, mp, 0);
+				if (m->entry && jv_eq(m->entry, mp))
+					entry_found = 1;
+				sc->files++;
+				sc->bytes += ap->rfiles[j].size;
+				/* Zero new data blocks for hard-linked reused files. */
+			}
+		} else {
+			for (j = 0; j < ap->pk.n; j++) {
+				const struct zentry *e = &ap->pk.e[j];
+				char *mp;
+
+				if (is_asset_meta_file(e))
+					continue;
+				mp = mount_join(ap->req->mount, e->name);
+				if (e->dir) {
+					add_dir_prefixes(&dirs_a, &dirs_r, &dirs_e, mp, 1);
+				} else {
+					if (!pathset_insert(&files_r, rust_lowercase(mp))) {
+						gc_fail("invalid", "path collision across packages: \"%s\"", mp);
+						free(mp);
+						goto out;
+					}
+					pathset_insert(&files_a, ascii_lower_str(mp));
+					add_dir_prefixes(&dirs_a, &dirs_r, &dirs_e, mp, 0);
+					if (m->entry && jv_eq(m->entry, mp))
+						entry_found = 1;
+					sc->files++;
+					sc->bytes += e->size;
+					sc->blocks += fsx_blocks_for(e->size);
+				}
+				free(mp);
+			}
+		}
+		/* .gizlet/assets/<name>.CHECKSUMS */
+		sc->files++;
+		sc->bytes += ap->sums_len;
+		sc->blocks += fsx_blocks_for(ap->sums_len);
+	}
+
+	/* Check that no file is also a folder (case-insensitive). */
+	for (i = 0; i < dirs_a.cap; i++) {
+		if (dirs_a.slot[i] && pathset_has(&files_a, dirs_a.slot[i])) {
+			gc_fail("invalid", "path collision: \"%s\" is both a file and a folder",
+				dirs_a.slot[i]);
+			goto out;
+		}
+	}
+	for (i = 0; i < dirs_r.cap; i++) {
+		if (dirs_r.slot[i] && pathset_has(&files_r, dirs_r.slot[i])) {
+			gc_fail("invalid", "path collision: \"%s\" is both a file and a folder",
+				dirs_r.slot[i]);
+			goto out;
+		}
+	}
+
+	if (m->entry && m->entry->len && !m->runtime && !m->payload && m->runner && !entry_found) {
+		gc_fail("invalid", "%s has no entry file %s", pk->label, m->entry->str);
+		goto out;
+	}
+	sc->dirs = dirs_e.n;
+	rc = 0;
+out:
+	pathset_free(&files_r);
+	pathset_free(&files_a);
+	pathset_free(&dirs_a);
+	pathset_free(&dirs_r);
+	pathset_free(&dirs_e);
 	return rc;
 }
 
@@ -2267,7 +3397,8 @@ static int make_dirs(ext2_ino_t root, const char *rel, int file, ext2_ino_t *out
 	return rc;
 }
 
-static int unpack(struct pkg *pk, const struct manifest *m, ext2_ino_t stage)
+static int unpack(struct pkg *pk, const struct manifest *m, ext2_ino_t stage,
+		  uint64_t *prog_done, uint64_t prog_total)
 {
 	size_t i;
 
@@ -2291,14 +3422,104 @@ static int unpack(struct pkg *pk, const struct manifest *m, ext2_ino_t stage)
 		s.z = zip_stream(&pk->src, e, 1);
 		if (!s.z)
 			return -1;
-		rc = fsx_create(parent, base, mode, e->size, zsrc_read, &s, sha, &pk->done,
-				pk->total, e->name, 0, &ino);
+		rc = fsx_create(parent, base, mode, e->size, zsrc_read, &s, sha, prog_done,
+				prog_total, e->name, 0, &ino);
 		zip_close(s.z);
 		if (rc)
 			return -1;
 		if (memcmp(sha, pk->sha[i], 32))
 			return gc_fail("checksum", "%s: %s changed while it was copied", pk->label,
 				       e->name);
+	}
+	return 0;
+}
+
+static int unpack_assets(struct asset_pkg *aps, size_t naps, const struct manifest *m,
+			 ext2_ino_t stage, uint64_t *prog_done, uint64_t prog_total)
+{
+	ext2_ino_t meta_dir;
+	size_t i, j;
+
+	if (!naps)
+		return 0;
+	if (make_dirs(stage, ".gizlet/assets", 0, &meta_dir, NULL))
+		return -1;
+	for (i = 0; i < naps; i++) {
+		struct asset_pkg *ap = &aps[i];
+		char *cname;
+		int rc;
+
+		if (ap->req->mount[0]) {
+			ext2_ino_t mdir;
+
+			if (make_dirs(stage, ap->req->mount, 0, &mdir, NULL))
+				return -1;
+		}
+		if (ap->reusing) {
+			for (j = 0; j < ap->nrfiles; j++) {
+				const char *base;
+				ext2_ino_t parent;
+
+				if (gc_check_stop())
+					return -1;
+				if (make_dirs(stage, ap->rfiles[j].mounted, 1, &parent, &base))
+					return -1;
+				if (fsx_hardlink(parent, base, ap->rfiles[j].ino, 0))
+					return -1;
+			}
+		} else {
+			for (j = 0; j < ap->pk.n; j++) {
+				const struct zentry *e = &ap->pk.e[j];
+				unsigned char sha[32];
+				const char *base;
+				struct zsrc s;
+				ext2_ino_t parent, ino;
+				char *mp;
+				int mode;
+
+				if (is_asset_meta_file(e))
+					continue;
+				mp = mount_join(ap->req->mount, e->name);
+				if (e->dir) {
+					rc = make_dirs(stage, mp, 0, &parent, NULL);
+					free(mp);
+					if (rc)
+						return -1;
+					continue;
+				}
+				if (make_dirs(stage, mp, 1, &parent, &base)) {
+					free(mp);
+					return -1;
+				}
+				mode = e->executable || (m->entry && jv_eq(m->entry, mp)) ?
+				       GC_PACKAGE_EXEC_MODE : GC_PACKAGE_FILE_MODE;
+				s.z = zip_stream(&ap->pk.src, e, 1);
+				if (!s.z) {
+					free(mp);
+					return -1;
+				}
+				rc = fsx_create(parent, base, mode, e->size, zsrc_read, &s, sha,
+						prog_done, prog_total, mp, 0, &ino);
+				zip_close(s.z);
+				if (rc) {
+					free(mp);
+					return -1;
+				}
+				if (memcmp(sha, ap->pk.sha[j], 32)) {
+					gc_fail("checksum", "%s: %s changed while it was copied",
+						ap->pk.label, e->name);
+					free(mp);
+					return -1;
+				}
+				free(mp);
+			}
+		}
+		cname = concat3(ap->req->name, ".", CHECKSUMS);
+		rc = fsx_write_buffer(meta_dir, cname, GC_PACKAGE_FILE_MODE,
+				      ap->sums_data, ap->sums_len);
+		free(cname);
+		if (rc)
+			return -1;
 	}
 	return 0;
 }
@@ -2404,6 +3625,7 @@ static int install(const cJSON *args, cJSON **result)
 	struct req r;
 	struct dirs d;
 	struct pkg pk;
+	struct asset_pkg aps[MAX_ASSETS];
 	struct scan sc;
 	struct manifest m, old;
 	struct store_state st;
@@ -2411,15 +3633,17 @@ static int install(const cJSON *args, cJSON **result)
 	struct ext2_inode_large inode;
 	struct sbuf b = { NULL, 0, 0 };
 	char before[48], *old_name = NULL, *profile = NULL, *target = NULL, *tier = NULL;
-	ext2_ino_t ino, pkg_dir = 0, other_dir = 0, stage, pdir = 0, sdir = 0;
+	ext2_ino_t ino, old_app_ino = 0, pkg_dir = 0, other_dir = 0, stage, pdir = 0, sdir = 0;
 	int is_rt = 0, installed = 0, has_old = 0, backup = 0, had_old_rt_origin = 0;
 	int recorded, staged = 0, pending = 0, starred = 0, rc = -1;
-	unsigned long long needed;
+	unsigned long long needed, extra_zip_bytes = 0, write_bytes = 0;
+	uint64_t prog_done = 0, prog_total = 0;
 	long long free_bytes;
-	size_t idlen;
+	size_t idlen, i, j;
 	blk64_t blk;
 
 	memset(&pk, 0, sizeof(pk));
+	memset(aps, 0, sizeof(aps));
 	memset(&m, 0, sizeof(m));
 	memset(&old, 0, sizeof(old));
 	memset(&st, 0, sizeof(st));
@@ -2432,8 +3656,13 @@ static int install(const cJSON *args, cJSON **result)
 	if (card_open() || card_can_write() || open_dirs(&d))
 		return -1;
 
+	for (i = 0; i < r.nassets; i++)
+		if (!r.assets[i].reuse)
+			extra_zip_bytes += r.assets[i].size * 3;
+	prog_total = r.size * 3 + extra_zip_bytes;
+
 	/* 1. the source's size and SHA-256 */
-	if (open_package(&d, &r, &pk))
+	if (open_archive(&d, r.src, r.inbox, r.size, r.digest, &pk, &prog_done, &prog_total))
 		goto out;
 	/* 2, 3. the zip and the manifest */
 	if (zip_entries(&pk.src, &pk.e, &pk.n) || package_manifest(&pk, &m))
@@ -2472,7 +3701,11 @@ static int install(const cJSON *args, cJSON **result)
 		gc_fail("tier", "%s needs a full-tier device; this one is %s", r.app, tier);
 		goto out;
 	}
-	if (scan_package(&pk, &m, &sc))
+	if (check_manifest_assets_req(&m, &r))
+		goto out;
+	if (scan_package(&pk, &m, &sc, &prog_done, &prog_total, extra_zip_bytes))
+		goto out;
+	if (check_manifest_assets_req(&m, &r))
 		goto out;
 
 	/* 4. cross-kind conflicts and what is installed once recovery runs */
@@ -2508,6 +3741,7 @@ static int install(const cJSON *args, cJSON **result)
 			goto out;
 		}
 		has_old = 1;
+		old_app_ino = ino;
 		{
 			int l = load_app(ino, r.app, &old, before);
 
@@ -2539,6 +3773,45 @@ static int install(const cJSON *args, cJSON **result)
 	}
 	if (store_state(&d, &st))
 		goto out;
+
+	/* 4b. Schema 4 companion assets: verify reuse on card or scan .gzla archives. */
+	if (m.schema == 4) {
+		for (i = 0; i < r.nassets; i++) {
+			aps[i].req = &r.assets[i];
+			if (r.assets[i].reuse) {
+				char why[256];
+				int rrc = try_reuse_asset(&r.assets[i],
+							  has_old && installed ? old_app_ino : 0,
+							  installed ? &old : NULL, &st.origins,
+							  r.app, &aps[i], &prog_done, &prog_total,
+							  why, sizeof(why));
+
+				if (rrc == -2)
+					goto out;
+				if (rrc == 1) {
+					if (!r.assets[i].src && !r.assets[i].inbox) {
+						gc_fail("reuse_invalid", "cannot reuse asset %s: %s",
+							r.assets[i].name, why);
+						goto out;
+					}
+					gc_clear_error();
+					aps[i].reusing = 0;
+				}
+			}
+			if (!aps[i].reusing) {
+				if (open_archive(&d, r.assets[i].src, r.assets[i].inbox,
+						 r.assets[i].size, r.assets[i].digest,
+						 &aps[i].pk, &prog_done, &prog_total))
+					goto out;
+				if (zip_entries(&aps[i].pk.src, &aps[i].pk.e, &aps[i].pk.n))
+					goto out;
+				if (scan_asset(&aps[i], r.app, &prog_done, &prog_total))
+					goto out;
+			}
+		}
+		if (verify_split_layout(&pk, &m, aps, r.nassets, &sc))
+			goto out;
+	}
 
 	/* 5. The origin. An install replaces the package with its ID whatever it
 	 * came from (another repository, a renamed one or a file), as the
@@ -2577,6 +3850,16 @@ static int install(const cJSON *args, cJSON **result)
 		}
 		neworigin.sha256 = json_new_string(r.sha);
 		neworigin.dev = r.dev;
+		if (m.schema == 4 && r.nassets > 0) {
+			neworigin.assets = gc_xmalloc(r.nassets * sizeof(*neworigin.assets));
+			neworigin.nassets = r.nassets;
+			for (i = 0; i < r.nassets; i++) {
+				neworigin.assets[i].name = json_new_string(r.assets[i].name);
+				neworigin.assets[i].mount = json_new_string(r.assets[i].mount);
+				neworigin.assets[i].size = r.assets[i].size;
+				neworigin.assets[i].sha256 = json_new_string(r.assets[i].sha);
+			}
+		}
 	}
 	recorded = r.has_origin || (is_rt ? had_old_rt_origin : origins_find(&st.origins, r.app) >= 0);
 
@@ -2649,7 +3932,22 @@ static int install(const cJSON *args, cJSON **result)
 	staged = 1;
 	if (fsx_mkdir_at(pkg_dir, STAGING, GC_PACKAGE_DIR_MODE, 0, &stage, blk))
 		goto fail;
-	if (unpack(&pk, &m, stage) || stamp_new(stage, installed ? before : NULL))
+	for (i = 0; i < pk.n; i++)
+		if (!pk.e[i].dir)
+			write_bytes += pk.e[i].size;
+	if (m.schema == 4) {
+		for (i = 0; i < r.nassets; i++) {
+			if (aps[i].reusing)
+				continue;
+			for (j = 0; j < aps[i].pk.n; j++)
+				if (!aps[i].pk.e[j].dir && !is_asset_meta_file(&aps[i].pk.e[j]))
+					write_bytes += aps[i].pk.e[j].size;
+		}
+	}
+	prog_total = prog_done + write_bytes;
+	if (unpack(&pk, &m, stage, &prog_done, prog_total) ||
+	    unpack_assets(aps, m.schema == 4 ? r.nassets : 0, &m, stage, &prog_done, prog_total) ||
+	    stamp_new(stage, installed ? before : NULL))
 		goto fail;
 	/* 10. into place */
 	if (has_old && fsx_rename(pkg_dir, r.app, old_name))
@@ -2731,6 +4029,8 @@ out:
 	store_state_free(&st);
 	manifest_free(&m);
 	manifest_free(&old);
+	for (i = 0; i < MAX_ASSETS; i++)
+		asset_pkg_close(&aps[i]);
 	pkg_close(&pk);
 	return rc;
 }
