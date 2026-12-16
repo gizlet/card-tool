@@ -188,8 +188,8 @@ static int check_plan(struct stage *s, const cJSON *plan)
 		return 0;
 	schema_v = cJSON_GetObjectItemCaseSensitive(plan, "schema");
 	if (schema_v) {
-		if (number_arg(schema_v, &schema) || (schema != 1 && schema != 2))
-			return gc_fail("invalid", "plan.schema must be 1 or 2");
+		if (number_arg(schema_v, &schema) || (schema < 1 || schema > 3))
+			return gc_fail("invalid", "plan.schema must be 1, 2, or 3");
 	}
 	changes = cJSON_GetObjectItemCaseSensitive(plan, "changes");
 	if (changes && !cJSON_IsArray(changes))
@@ -289,6 +289,65 @@ static int check_plan(struct stage *s, const cJSON *plan)
 					}
 				}
 			}
+		} else if (!strcmp(op, "asset_add")) {
+			const cJSON *ao = cJSON_GetObjectItemCaseSensitive(c, "asset");
+			const cJSON *src_obj = c;
+			const char *aname, *afile, *asha;
+			const cJSON *v_mount, *v_size, *v_file;
+			unsigned long long asize;
+			unsigned char ad[32];
+			size_t flen;
+
+			if (schema < 3)
+				return gc_fail("invalid", "plan asset_add requires plan schema 3");
+			if (ao && !cJSON_IsNull(ao)) {
+				if (!cJSON_IsObject(ao))
+					return gc_fail("invalid", "plan asset_add asset must be an object");
+				src_obj = ao;
+			}
+			aname = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(src_obj, "name"));
+			if (!aname || !gc_asset_name_ok(aname, strlen(aname)))
+				return gc_fail("invalid", "plan asset_add has invalid name %s",
+					       aname ? aname : "(none)");
+			v_mount = cJSON_GetObjectItemCaseSensitive(src_obj, "mount");
+			if (v_mount && !cJSON_IsNull(v_mount)) {
+				if (!cJSON_IsString(v_mount) ||
+				    !gc_asset_mount_ok(v_mount->valuestring, strlen(v_mount->valuestring)))
+					return gc_fail("invalid", "plan asset_add %s has an invalid mount", aname);
+			}
+			v_size = cJSON_GetObjectItemCaseSensitive(src_obj, "size");
+			if (number_arg(v_size, &asize))
+				return gc_fail("invalid", "plan asset_add %s has a bad size", aname);
+			asha = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(src_obj, "sha256"));
+			if (parse_hex(asha, ad))
+				return gc_fail("invalid", "plan asset_add %s has a bad sha256", aname);
+			v_file = cJSON_GetObjectItemCaseSensitive(src_obj, "file");
+			if (!v_file && src_obj != c)
+				v_file = cJSON_GetObjectItemCaseSensitive(c, "file");
+			afile = cJSON_GetStringValue(v_file);
+			if (!afile)
+				return gc_fail("invalid", "plan asset_add %s requires file", aname);
+			flen = strlen(afile);
+			if (flen <= 5 || strcmp(afile + flen - 5, ".gzla"))
+				return gc_fail("invalid", "plan asset_add %s: file %s must end in .gzla",
+					       aname, afile);
+			e = find(s, afile);
+			if (!e || e->is_dir)
+				return gc_fail("invalid", "the plan adds asset %s (%s), which is not among the files",
+					       aname, afile);
+			if (asize != e->size)
+				return gc_fail("invalid", "the plan's size for %s differs from the file's", afile);
+			if (memcmp(ad, e->sha, 32))
+				return gc_fail("invalid", "the plan's sha256 for %s differs from the file's", afile);
+		} else if (!strcmp(op, "asset_remove")) {
+			const char *aname;
+
+			if (schema < 3)
+				return gc_fail("invalid", "plan asset_remove requires plan schema 3");
+			aname = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(c, "name"));
+			if (!aname || !gc_asset_name_ok(aname, strlen(aname)))
+				return gc_fail("invalid", "plan asset_remove has invalid name %s",
+					       aname ? aname : "(none)");
 		} else if (!strcmp(op, "system")) {
 			const char *dir = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(c, "dir"));
 

@@ -266,6 +266,53 @@ def install_tests(card, work, summary):
     summary["origins"][split_app] = split_origin["repo"]
     summary["split_origin_assets"] = {split_app: split_assets_mf}
 
+    # Schema 5 install (unhosted slot + omitted optional DLC), then asset_add, info, asset_remove, asset_add.
+    s5_app = "io.gizlet.smoke-s5"
+    s5_origin = {"repo": "github.com/gizlet/smoke-s5", "repository_id": 4, "channel": "stable"}
+    dlc_path = os.path.join(work, "apps", f"{s5_app}-assets-zh-patch.gzla")
+    dlc_data, dlc_want = write_asset_pack(dlc_path, s5_app, "zh-patch", "patches/zh", {
+        "ui.dat": (os.urandom(32000), 0o644),
+    })
+    dlc_sha = hashlib.sha256(dlc_data).hexdigest()
+    s5_slots = [
+        {"name": "gamedata", "kind": "dir", "mount": "", "download": False, "required": True},
+        {"name": "zh-patch", "kind": "dir", "mount": "patches/zh", "download": True, "required": False,
+         "size": len(dlc_data), "sha256": dlc_sha},
+    ]
+    s5_path = os.path.join(work, "apps", f"{s5_app}-0.1.0.gzl")
+    s5_data, s5_want, _ = write_app_package(s5_path, s5_app, "0.1.0",
+                                            extra_mf={"schema": 5, "kind": "app", "assets": s5_slots})
+    r = card.run("install", {
+        "app": s5_app, "src": s5_path, "size": len(s5_data),
+        "sha256": hashlib.sha256(s5_data).hexdigest(), "origin": s5_origin,
+    })
+    expect((r["id"], r["version"], r["replaced"]) == (s5_app, "0.1.0", None), f"s5 install: {r}")
+    s5_pkg = [p for p in card.run("info")["packages"] if p["id"] == s5_app][0]
+    expect(s5_pkg.get("installed_assets") == [], f"s5 info before dlc: {s5_pkg}")
+    r_add = card.run("asset_add", {
+        "app": s5_app,
+        "asset": {"name": "zh-patch", "mount": "patches/zh", "size": len(dlc_data),
+                  "sha256": dlc_sha, "src": dlc_path},
+    })
+    expect((r_add["id"], r_add["name"], r_add["replaced"]) == (s5_app, "zh-patch", False), f"asset_add: {r_add}")
+    r_rm = card.run("asset_remove", {"app": s5_app, "name": "zh-patch"})
+    expect(r_rm["removed"] is True, f"asset_remove: {r_rm}")
+    r_add2 = card.run("asset_add", {
+        "app": s5_app,
+        "asset": {"name": "zh-patch", "mount": "patches/zh", "size": len(dlc_data),
+                  "sha256": dlc_sha, "path": dlc_path},
+    })
+    expect((r_add2["id"], r_add2["name"], r_add2["replaced"]) == (s5_app, "zh-patch", False), f"asset_add2: {r_add2}")
+    s5_pkg2 = [p for p in card.run("info")["packages"] if p["id"] == s5_app][0]
+    expect(s5_pkg2.get("installed_assets") == ["zh-patch"], f"s5 info after dlc: {s5_pkg2}")
+    s5_combined = dict(s5_want)
+    s5_combined.update(dlc_want)
+    summary["apps"][s5_app] = s5_combined
+    summary["origins"][s5_app] = s5_origin["repo"]
+    summary["split_origin_assets"][s5_app] = [
+        {"name": "zh-patch", "mount": "patches/zh", "size": len(dlc_data), "sha256": dlc_sha}
+    ]
+
 
 def open_handle(device, write):
     """The device opened as Gizlet.FlashHelper opens a card, inheritable."""

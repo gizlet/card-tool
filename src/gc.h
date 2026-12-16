@@ -16,7 +16,7 @@
 #include "ext2fs/ext2fs.h"
 #include "cJSON.h"
 
-#define GC_VERSION "0.5.0"
+#define GC_VERSION "0.6.0"
 #define GC_DATA_UUID "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
 
 /*
@@ -362,6 +362,8 @@ int op_rm(const cJSON *args, cJSON **result);
 int op_grow(const cJSON *args, cJSON **result);
 int op_install(const cJSON *args, cJSON **result);
 int op_uninstall(const cJSON *args, cJSON **result);
+int op_asset_add(const cJSON *args, cJSON **result);
+int op_asset_remove(const cJSON *args, cJSON **result);
 /* The profile the handheld mounts next (device/boot-profile, else the
  * oldest), as a new string, or NULL. */
 char *install_boot_profile(void);

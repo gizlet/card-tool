@@ -227,6 +227,8 @@ int gc_asset_name_ok(const char *s, size_t len)
 			if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
 			      c == '.' || c == '_' || c == '-'))
 				return 0;
+			if (c == '.' && s[i - 1] == '.')
+				return 0;
 		}
 	}
 	return 1;
@@ -242,6 +244,14 @@ int gc_asset_mount_ok(const char *s, size_t len)
 		return 0;
 	if (len == 0)
 		return 1;
+	if (len > 200)
+		return 0;
+	for (first_len = 0; first_len < len; first_len++) {
+		unsigned char c = (unsigned char) s[first_len];
+
+		if (c < 0x20 || c == 0x7f)
+			return 0;
+	}
 	if (memchr(s, 0, len) || !rust_utf8_ok(s, len))
 		return 0;
 	if (zip_name_problem(s) != NULL)
