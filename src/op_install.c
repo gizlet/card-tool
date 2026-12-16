@@ -843,6 +843,12 @@ static int parse_manifest(const char *text, size_t len, struct manifest *m, char
 						 af[0]->str);
 					goto bad;
 				}
+				if (is_file && download) {
+					snprintf(why, whylen,
+						 "manifest.json: file asset `%s` requires download = false",
+						 af[0]->str);
+					goto bad;
+				}
 			}
 			if (download) {
 				if (!af[2] || af[2]->type != JV_NUM || !af[3] || af[3]->type != JV_STR) {

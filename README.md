@@ -364,7 +364,8 @@ Every check runs before the first write; a refused install writes nothing.
    (`assets` is forbidden on schemas 1–3). Schema 4 requires exact 1-to-1
    matching of the request's `assets` in order, `name`, normalized `mount`,
    `size` and `sha256`. Schema 5 accepts per-slot `kind` (`"dir"` default
-   or `"file"`, where `"file"` requires non-empty `mount`), `download`
+   or `"file"`, where `"file"` requires non-empty `mount` and
+   `download: false`), `download`
    (`true` default; `size`/`sha256` required when `true` and forbidden when
    `false`), `required` (`true` default), `title`, `titles`, and `detect`
    (up to 4 rule objects), requires non-overlapping mounts among locally

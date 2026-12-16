@@ -2494,9 +2494,17 @@ def test_schema5_rejections():
     rej("schema 5 >8 assets", schema5_code_pkg(app, "1.0.0", [
         {"name": f"s{i}", "mount": f"m{i}", "download": False} for i in range(9)
     ]))
-    # kind="file" requires non-empty mount; invalid kind rejected.
+    # kind="file" requires non-empty mount and download=false; invalid kind rejected.
     rej("file empty mount", schema5_code_pkg(app, "1.0.0", [
         {"name": "rom", "kind": "file", "mount": "", "download": False}
+    ]))
+    rej("file with download=true", schema5_code_pkg(app, "1.0.0", [
+        {"name": "rom", "kind": "file", "mount": "rom/game.gba",
+         "download": True, "required": False, "size": len(gzla), "sha256": sha(gzla)}
+    ]))
+    rej("file with default download=true", schema5_code_pkg(app, "1.0.0", [
+        {"name": "rom", "kind": "file", "mount": "rom/game.gba",
+         "required": False, "size": len(gzla), "sha256": sha(gzla)}
     ]))
     rej("invalid kind", schema5_code_pkg(app, "1.0.0", [
         {"name": "rom", "kind": "symlink", "mount": "a", "download": False}
