@@ -126,11 +126,15 @@ int gc_fail_ext2(errcode_t err, const char *fmt, ...)
 {
 	char what[512];
 	va_list ap;
+	int first = !gc_err.code;
 
 	va_start(ap, fmt);
 	vsnprintf(what, sizeof(what), fmt, ap);
 	va_end(ap);
-	return gc_fail(gc_ext2_code(err), "%s: %s", what, error_message(err));
+	gc_fail(gc_ext2_code(err), "%s: %s", what, error_message(err));
+	if (first)
+		gc_err.from_fs = 1;
+	return -1;
 }
 
 void gc_emit(cJSON *line)

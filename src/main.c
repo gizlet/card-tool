@@ -30,7 +30,7 @@ static const char usage[] =
 
 static int dispatch(const char *op, const cJSON *args, cJSON **result, int serving)
 {
-	int ok;
+	int ok, rc;
 
 	if (!strcmp(op, "grow")) {
 		if (serving)
@@ -45,29 +45,38 @@ static int dispatch(const char *op, const cJSON *args, cJSON **result, int servi
 	}
 	if (!strcmp(op, "info"))
 		return op_info(args, result);
-	if (!strcmp(op, "stage"))
-		return op_stage(args, result);
 	if (!strcmp(op, "check"))
 		return card_check(result, &ok);
 	if (!strcmp(op, "ls"))
 		return op_ls(args, result);
 	if (!strcmp(op, "get"))
 		return op_get(args, result);
-	if (!strcmp(op, "put"))
-		return op_put(args, result);
-	if (!strcmp(op, "rm"))
-		return op_rm(args, result);
-	if (!strcmp(op, "install"))
-		return op_install(args, result);
-	if (!strcmp(op, "uninstall"))
-		return op_uninstall(args, result);
-	if (!strcmp(op, "asset_add"))
-		return op_asset_add(args, result);
-	if (!strcmp(op, "asset_remove"))
-		return op_asset_remove(args, result);
 	if (!strcmp(op, "close"))
 		return card_close(result);
-	return gc_fail("unsupported", "unknown operation %s", op);
+	if (!strcmp(op, "stage"))
+		rc = op_stage(args, result);
+	else if (!strcmp(op, "put"))
+		rc = op_put(args, result);
+	else if (!strcmp(op, "rm"))
+		rc = op_rm(args, result);
+	else if (!strcmp(op, "install"))
+		rc = op_install(args, result);
+	else if (!strcmp(op, "uninstall"))
+		rc = op_uninstall(args, result);
+	else if (!strcmp(op, "asset_add"))
+		rc = op_asset_add(args, result);
+	else if (!strcmp(op, "asset_remove"))
+		rc = op_asset_remove(args, result);
+	else
+		return gc_fail("unsupported", "unknown operation %s", op);
+	if (rc && card.cleared_valid && gc_err.code &&
+	    (!strcmp(gc_err.code, "fs_errors") ||
+	     (gc_err.from_fs && !strcmp(gc_err.code, "io")))) {
+		card.write_failed = 1;
+		card.state = "errors";
+		card.writable = 0;
+	}
+	return rc;
 }
 
 static cJSON *response(const cJSON *id, int rc, cJSON *result)

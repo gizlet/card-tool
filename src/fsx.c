@@ -521,6 +521,133 @@ cJSON *fsx_read_json(ext2_ino_t dir, const char *name, int *present)
 /* ---- creating ---- */
 
 /*
+ * Zeroes the uninitialized tail of `ino`'s group inode table (from the group's
+ * current first_unused inode through the end of the group's inode table) and
+ * marks EXT2_BG_INODE_ZEROED before any new inode in that group is written.
+ *
+ * `grow` leaves newly added groups without EXT2_BG_INODE_ZEROED, so their
+ * inode table blocks on a reused card still hold old bytes. Zeroing the whole
+ * group's remaining table (typically 512 KiB once per 2048 inodes) is needed
+ * for crash safety too: if a write is cut short after linking an inode in `g`
+ * before bg_itable_unused is flushed, e2fsck -p clears bg_itable_unused for
+ * the entire group and rescans all of its inode table blocks.
+ */
+static int zero_uninit_itable(ext2_ino_t ino)
+{
+	unsigned isz = EXT2_INODE_SIZE(FS->super);
+	unsigned bs = FS->blocksize;
+	unsigned ipg = FS->super->s_inodes_per_group;
+	dgrp_t g = ext2fs_group_of_ino(FS, ino);
+	unsigned unused, used, ipb, keep, chunk;
+	blk64_t itable, b, end;
+	unsigned char *buf;
+	errcode_t err = 0;
+	int touched = 0;
+
+	if (!ext2fs_has_group_desc_csum(FS) ||
+	    ext2fs_bg_flags_test(FS, g, EXT2_BG_INODE_ZEROED))
+		return 0;
+	unused = ext2fs_bg_itable_unused(FS, g);
+	if (!unused || unused > ipg || !isz || bs % isz != 0)
+		return 0;
+	used = ipg - unused;
+	ipb = bs / isz;
+	itable = ext2fs_inode_table_loc(FS, g);
+	if (!itable)
+		return gc_fail_ext2(EXT2_ET_MISSING_INODE_TABLE,
+				    "locating inode table for group %u", g);
+	if (itable < FS->super->s_first_data_block ||
+	    FS->inode_blocks_per_group == 0 ||
+	    itable >= ext2fs_blocks_count(FS->super) ||
+	    FS->inode_blocks_per_group >
+	    ext2fs_blocks_count(FS->super) - itable)
+		return gc_fail_ext2(EXT2_ET_GDESC_BAD_INODE_TABLE,
+				    "locating inode table for group %u", g);
+	b = itable + used / ipb;
+	end = itable + FS->inode_blocks_per_group;
+	chunk = CHUNK_BLOCKS;
+	if (chunk > (1u << 20) / bs)
+		chunk = (1u << 20) / bs;
+	if (!chunk)
+		chunk = 1;
+	buf = calloc(chunk, bs);
+	if (!buf)
+		return gc_fail("io", "out of memory");
+	keep = (used % ipb) * isz;
+	if (keep && b < end) {
+		err = io_channel_read_blk64(FS->io, b, 1, buf);
+		if (!err) {
+			memset(buf + keep, 0, bs - keep);
+			err = io_channel_write_blk64(FS->io, b, 1, buf);
+		}
+		if (!err) {
+			memset(buf, 0, keep);
+			b++;
+			touched = 1;
+		}
+	}
+	while (!err && b < end) {
+		unsigned n = (end - b < chunk) ? (unsigned) (end - b) : chunk;
+
+		err = io_channel_write_blk64(FS->io, b, (int) n, buf);
+		if (!err) {
+			b += n;
+			touched = 1;
+		}
+	}
+	free(buf);
+	if (touched)
+		ext2fs_flush_icache(FS);
+	if (err)
+		return gc_fail_ext2(err, "zeroing inode table block %llu",
+				    (unsigned long long) b);
+	ext2fs_bg_flags_set(FS, g, EXT2_BG_INODE_ZEROED);
+	ext2fs_group_desc_csum_set(FS, g);
+	ext2fs_mark_super_dirty(FS);
+	return 0;
+}
+
+static int alloc_inode(ext2_ino_t parent, int mode, const char *name,
+		       ext2_ino_t *out)
+{
+	dgrp_t start_g = 0, uninit_g = 0;
+	int track_uninit = 0;
+	ext2_ino_t ino;
+	errcode_t err;
+
+	if (parent > 0 && parent <= FS->super->s_inodes_count)
+		start_g = ext2fs_group_of_ino(FS, parent);
+	if (ext2fs_has_group_desc_csum(FS) && FS->group_desc_count) {
+		dgrp_t i;
+
+		for (i = 0; i < FS->group_desc_count; i++) {
+			dgrp_t g = (start_g + i) % FS->group_desc_count;
+
+			if (ext2fs_bg_flags_test(FS, g, EXT2_BG_INODE_UNINIT)) {
+				if (ext2fs_bg_flags_test(FS, g, EXT2_BG_BLOCK_UNINIT)) {
+					uninit_g = g;
+					track_uninit = 1;
+				}
+				break;
+			}
+			if (ext2fs_bg_free_inodes_count(FS, g) > 0)
+				break;
+		}
+	}
+	err = ext2fs_new_inode(FS, parent, mode, NULL, &ino);
+	/* libext2fs's check_inode_uninit clears EXT2_BG_BLOCK_UNINIT without
+	 * marking the block bitmap dirty; mark it so flush writes the bitmap. */
+	if (track_uninit && !ext2fs_bg_flags_test(FS, uninit_g, EXT2_BG_BLOCK_UNINIT))
+		ext2fs_mark_bb_dirty(FS);
+	if (err)
+		return gc_fail_ext2(err, "allocating an inode for %s", name);
+	if (zero_uninit_itable(ino))
+		return -1;
+	*out = ino;
+	return 0;
+}
+
+/*
  * Creates a directory in an order that leaves, wherever it is cut short,
  * a filesystem e2fsck -p repairs without asking:
  *   1. the inode, complete but deleted (no links, dtime set), which
@@ -538,7 +665,7 @@ cJSON *fsx_read_json(ext2_ino_t dir, const char *name, int *present)
 static int mkdir_owned(ext2_ino_t parent, const char *name, int mode, unsigned uid,
 		       unsigned gid, long long mtime, ext2_ino_t *ret, blk64_t prefer)
 {
-	struct ext2_inode_large inode, slot, pinode;
+	struct ext2_inode_large inode, pinode;
 	long long now = 0;
 	ext2_ino_t ino, existing;
 	blk64_t blk = 0;
@@ -547,28 +674,18 @@ static int mkdir_owned(ext2_ino_t parent, const char *name, int mode, unsigned u
 
 	if (!ext2fs_lookup(FS, parent, name, strlen(name), NULL, &existing))
 		return gc_fail("exists", "%s already exists", name);
-	err = ext2fs_new_inode(FS, parent, LINUX_S_IFDIR | 0755, NULL, &ino);
-	if (err)
-		return gc_fail_ext2(err, "allocating an inode for %s", name);
+	if (alloc_inode(parent, LINUX_S_IFDIR | 0755, name, &ino))
+		return -1;
 	memset(&inode, 0, sizeof(inode));
 	err = ext2fs_new_block2(FS, ext2fs_find_inode_goal(FS, ino, (struct ext2_inode *) &inode, 0),
 				NULL, &blk);
 	if (err)
 		return gc_fail_ext2(err, "allocating a block for %s", name);
-	ext2fs_inode_alloc_stats2(FS, ino, +1, 1);
-	ext2fs_block_alloc_stats2(FS, blk, +1);
-	/* The directory block's checksum covers the inode's generation:
-	 * keep the one the slot has on the card. */
-	memset(&slot, 0, sizeof(slot));
-	err = ext2fs_read_inode_full(FS, ino, (struct ext2_inode *) &slot, sizeof(slot));
-	if (err) {
-		ext2fs_block_alloc_stats2(FS, blk, -1);
-		ext2fs_inode_alloc_stats2(FS, ino, -1, 1);
-		return gc_fail_ext2(err, "reading inode %u", ino);
-	}
+	/* Keep i_generation at 0 (matching create_file and ext2fs_mkdir2):
+	 * write_new_inode writes the slot before ext2fs_write_dir_block4 hashes
+	 * it, and a freshly grown group's slot may hold arbitrary old bytes. */
 	inode.i_mode = LINUX_S_IFDIR | (mode & 07777);
 	set_owner(&inode, uid, gid);
-	inode.i_generation = slot.i_generation;
 	inode.i_size = FS->blocksize;
 	ext2fs_iblk_set(FS, (struct ext2_inode *) &inode, 1);
 	if (ext2fs_has_feature_extents(FS->super)) {
@@ -590,8 +707,12 @@ static int mkdir_owned(ext2_ino_t parent, const char *name, int mode, unsigned u
 	set_times_now(&inode, mtime);
 	inode.i_links_count = 0;
 	ext2fs_set_dtime(FS, (struct ext2_inode *) &inode);
+	/* Write the inode before lowering bg_itable_unused via alloc stats, so
+	 * a write failure never exposes an unwritten slot to e2fsck. */
 	if (write_new_inode(ino, &inode))
-		goto undo;
+		return -1;
+	ext2fs_inode_alloc_stats2(FS, ino, +1, 1);
+	ext2fs_block_alloc_stats2(FS, blk, +1);
 	err = ext2fs_new_dir_block(FS, ino, parent, &block);
 	if (!err)
 		err = ext2fs_write_dir_block4(FS, blk, block, 0, ino);
@@ -687,9 +808,8 @@ static int create_file(struct create_args *a)
 	int linked = 0;
 
 	sha256_init(&sha);
-	err = ext2fs_new_inode(FS, a->parent, LINUX_S_IFREG | a->mode, NULL, &ino);
-	if (err)
-		return gc_fail_ext2(err, "allocating an inode for %s", a->name);
+	if (alloc_inode(a->parent, LINUX_S_IFREG | a->mode, a->name, &ino))
+		return -1;
 	memset(&inode, 0, sizeof(inode));
 	inode.i_mode = LINUX_S_IFREG | (a->mode & 07777);
 	set_owner(&inode, a->uid, a->gid);

@@ -270,6 +270,7 @@ int card_open(void)
 					   !strcmp(card.state, "recovered"));
 	card.cleared_valid = 0;
 	card.checked = 0;
+	card.write_failed = 0;
 	card.features[0] = fs->super->s_feature_compat;
 	card.features[1] = fs->super->s_feature_incompat;
 	card.features[2] = fs->super->s_feature_ro_compat;
@@ -579,6 +580,9 @@ int card_can_write(void)
 {
 	if (card_open())
 		return -1;
+	if (card.write_failed)
+		return gc_fail("fs_errors",
+			       "an earlier write failed; insert the card in the handheld and start it once");
 	if (card.cleared_valid)
 		return 0;
 	if (!card.device_rw)
@@ -599,6 +603,9 @@ int card_begin_write(void)
 
 	if (card_open())
 		return -1;
+	if (card.write_failed)
+		return gc_fail("fs_errors",
+			       "an earlier write failed; insert the card in the handheld and start it once");
 	if (card.cleared_valid)
 		return 0;
 	if (!card.device_rw)
@@ -657,7 +664,7 @@ int card_close(cJSON **result)
 			return -1;
 		if (card_check(&check, &ok))
 			return -1;
-		if (ok) {
+		if (ok && !card.write_failed) {
 			fs->super->s_state |= EXT2_VALID_FS;
 			if (fs->super->s_feature_compat != card.features[0] ||
 			    fs->super->s_feature_incompat != card.features[1] ||
@@ -679,6 +686,8 @@ int card_close(cJSON **result)
 	disk_sync();
 	card.is_open = 0;
 	card.fs = NULL;
+	card.cleared_valid = 0;
+	card.write_failed = 0;
 	if (err) {
 		cJSON_Delete(check);
 		return gc_fail_ext2(err, "closing the filesystem");
