@@ -1,5 +1,6 @@
 """gizlet-card tests. Run through scripts/test.sh."""
 
+import errno
 import json
 import os
 import shutil
@@ -1479,6 +1480,510 @@ def test_grow():
     eq(gc("grow", dev=disk)["grown"], False)
     gc("grow", dev=disk, offset=P3_START * 512, ok="invalid")
     return "; ".join(results)
+
+
+def _exfat_boot_csum(data):
+    s = 0
+    for i, b in enumerate(data):
+        if i in (106, 107, 112):
+            continue
+        s = (((s & 1) << 31) | (s >> 1)) + b
+        s &= 0xFFFFFFFF
+    return s
+
+
+def _exfat_table_csum(data):
+    s = 0
+    for b in data:
+        s = (((s & 1) << 31) | (s >> 1)) + b
+        s &= 0xFFFFFFFF
+    return s
+
+
+def _exfat_set_csum(data):
+    s = 0
+    for i, b in enumerate(data):
+        if i in (2, 3):
+            continue
+        s = (((s & 1) << 15) | (s >> 1)) + b
+        s &= 0xFFFF
+    return s
+
+
+def _exfat_name_hash(name):
+    u = name.upper().encode("utf-16le")
+    h = 0
+    for b in u:
+        h = (((h & 1) << 15) | (h >> 1)) + b
+        h &= 0xFFFF
+    return h
+
+
+def _extract_sparse_slice(src_path, dst_path, offset, length):
+    with open(src_path, "rb") as src, open(dst_path, "wb") as dst:
+        dst.truncate(length)
+        end = offset + length
+        if hasattr(os, "SEEK_DATA") and hasattr(os, "SEEK_HOLE"):
+            fd = src.fileno()
+            cur = offset
+            try:
+                while cur < end:
+                    data_start = os.lseek(fd, cur, os.SEEK_DATA)
+                    if data_start >= end:
+                        break
+                    hole_start = os.lseek(fd, data_start, os.SEEK_HOLE)
+                    run_end = min(hole_start, end)
+                    os.lseek(fd, data_start, os.SEEK_SET)
+                    dst.seek(data_start - offset)
+                    rem = run_end - data_start
+                    while rem > 0:
+                        buf = os.read(fd, min(rem, 4 * MiB))
+                        if not buf:
+                            break
+                        dst.write(buf)
+                        rem -= len(buf)
+                    cur = run_end
+                return
+            except OSError as e:
+                if e.errno == errno.ENXIO:
+                    return
+        src.seek(offset)
+        rem, pos = length, 0
+        while rem > 0:
+            chunk = src.read(min(rem, 4 * MiB))
+            if not chunk:
+                break
+            if chunk.count(0) != len(chunk):
+                dst.seek(pos)
+                dst.write(chunk)
+            pos += len(chunk)
+            rem -= len(chunk)
+
+
+def verify_exfat_p4(disk, p4_start, p4_sectors, expect_label="GIZLETDATA",
+                    expect_dirs=("apps", "shared"), run_os_fsck=True):
+    """Validates MBR entry 4 and its exFAT filesystem against the Microsoft
+    exFAT specification, plus Apple fsck_exfat (macOS) or exfatprogs fsck.exfat
+    (Linux) when available."""
+    part_off = p4_start * 512
+    with open(disk, "rb") as f:
+        mbr_bytes = f.read(512)
+        eq(mbr_bytes[510:512], b"\x55\xaa", "MBR signature")
+        e4 = mbr_bytes[494:510]
+        eq(e4[4], 0x07, "MBR p4 type 0x07")
+        eq(struct.unpack_from("<II", e4, 8), (p4_start, p4_sectors), "MBR p4 LBA/sectors")
+        p3_start, p3_sectors = struct.unpack_from("<II", mbr_bytes, 446 + 32 + 8)
+        check(p4_start >= p3_start + p3_sectors, "p4 after p3")
+        check((p4_start + p4_sectors) * 512 <= os.path.getsize(disk), "p4 inside disk")
+
+        # Main and Backup Boot Regions (12 sectors each)
+        f.seek(part_off)
+        main_boot = f.read(12 * 512)
+        backup_boot = f.read(12 * 512)
+        eq(main_boot, backup_boot, "backup boot region matches main")
+        eq(main_boot[0:3], b"\xeb\x76\x90", "JumpBoot")
+        eq(main_boot[3:11], b"EXFAT   ", "FileSystemName")
+        eq(main_boot[11:64], b"\x00" * 53, "MustBeZero")
+        part_off_field, vol_len = struct.unpack_from("<QQ", main_boot, 64)
+        fat_off, fat_len, heap_off, cluster_cnt, root_cl, serial = struct.unpack_from("<6I", main_boot, 80)
+        fs_rev, vol_flags = struct.unpack_from("<HH", main_boot, 104)
+        bps_shift, spc_shift, num_fats, drive_sel, pct_in_use = struct.unpack_from("<5B", main_boot, 108)
+        eq(part_off_field, p4_start, "PartitionOffset")
+        eq(vol_len, p4_sectors, "VolumeLength")
+        eq(bps_shift, 9, "512-byte sectors")
+        check(spc_shift in (3, 6, 8), f"SectorsPerClusterShift {spc_shift}")
+        eq(num_fats, 1, "NumberOfFats")
+        eq(fs_rev, 0x0100, "FileSystemRevision 1.00")
+        eq(vol_flags, 0, "VolumeFlags clean")
+        eq(drive_sel, 0x80, "DriveSelect")
+        check(serial != 0, "non-zero VolumeSerialNumber")
+        eq(main_boot[510:512], b"\x55\xaa", "BootSignature")
+        for s in range(1, 9):
+            eq(main_boot[s * 512 + 508:s * 512 + 512], b"\x00\x00\x55\xaa", f"ext boot sig {s}")
+        eq(main_boot[9 * 512:11 * 512], b"\x00" * 1024, "OEM & reserved sectors zero")
+        want_csum = _exfat_boot_csum(main_boot[:11 * 512])
+        eq(main_boot[11 * 512:12 * 512], struct.pack("<I", want_csum) * 128, "BootChecksum sector")
+
+        spc = 1 << spc_shift
+        cl_bytes = spc * 512
+        check(fat_off >= 24 and fat_off + fat_len <= heap_off, "FAT bounds")
+        check(heap_off + cluster_cnt * spc <= vol_len, "Cluster heap bounds")
+        check(fat_len * 128 >= cluster_cnt + 2, "FAT covers all clusters")
+
+        # Root directory entries
+        heap_byte_off = part_off + heap_off * 512
+        f.seek(heap_byte_off + (root_cl - 2) * cl_bytes)
+        root_data = f.read(cl_bytes)
+        # Entry 0: Volume Label (0x83)
+        e0 = root_data[0:32]
+        eq(e0[0], 0x83, "volume label entry")
+        llen = e0[1]
+        eq(e0[2:2 + 2 * llen].decode("utf-16le"), expect_label, "volume label")
+        # Entry 1: Allocation Bitmap (0x81)
+        e1 = root_data[32:64]
+        eq(e1[0], 0x81, "bitmap entry")
+        eq(e1[1], 0, "bitmap flags")
+        bm_cl, bm_len = struct.unpack_from("<IQ", e1, 20)
+        eq(bm_cl, 2, "bitmap starts at cluster 2")
+        eq(bm_len, (cluster_cnt + 7) // 8, "bitmap length")
+        # Entry 2: Up-case Table (0x82)
+        e2 = root_data[64:96]
+        eq(e2[0], 0x82, "upcase entry")
+        up_csum = struct.unpack_from("<I", e2, 4)[0]
+        up_cl, up_len = struct.unpack_from("<IQ", e2, 20)
+        eq((up_len, up_csum), (5836, 0xE619D30D), "standard Microsoft upcase table")
+        f.seek(heap_byte_off + (up_cl - 2) * cl_bytes)
+        up_bytes = f.read(up_len)
+        eq(_exfat_table_csum(up_bytes), 0xE619D30D, "upcase data checksum")
+
+        # Subdirectories (apps/, shared/)
+        found_dirs = []
+        pos = 96
+        while pos < len(root_data) and root_data[pos] != 0:
+            eq(root_data[pos], 0x85, "file entry")
+            sec_cnt = root_data[pos + 1]
+            eq(sec_cnt, 2, "short ASCII dir entry set")
+            eset = root_data[pos:pos + 96]
+            eq(struct.unpack_from("<H", eset, 2)[0], _exfat_set_csum(eset), "entry set checksum")
+            eq(struct.unpack_from("<H", eset, 4)[0], 0x0010, "directory attribute")
+            eq(eset[22:25], b"\x80\x80\x80", "UTC offsets valid")
+            eq(eset[32], 0xC0, "stream extension")
+            eq(eset[33], 0x03, "AllocationPossible | NoFatChain")
+            nlen = eset[35]
+            nhash = struct.unpack_from("<H", eset, 36)[0]
+            vdl = struct.unpack_from("<Q", eset, 40)[0]
+            dcl = struct.unpack_from("<I", eset, 52)[0]
+            dlen = struct.unpack_from("<Q", eset, 56)[0]
+            eq(eset[64], 0xC1, "file name entry")
+            eq(eset[65], 0x00, "file name flags")
+            dname = eset[66:66 + 2 * nlen].decode("utf-16le")
+            eq(nhash, _exfat_name_hash(dname), f"NameHash for {dname}")
+            eq((vdl, dlen), (cl_bytes, cl_bytes), f"dir size for {dname}")
+            f.seek(heap_byte_off + (dcl - 2) * cl_bytes)
+            eq(f.read(cl_bytes), b"\x00" * cl_bytes, f"{dname}/ cluster is empty")
+            found_dirs.append((dname, dcl))
+            pos += 96
+        eq([n for n, _ in found_dirs], list(expect_dirs), "root subdirectories")
+        eq(root_data[pos:], b"\x00" * (len(root_data) - pos), "root dir zero tail")
+
+        # Verify FAT entries and zero tail
+        bm_cls = (bm_len + cl_bytes - 1) // cl_bytes
+        up_cls = (up_len + cl_bytes - 1) // cl_bytes
+        used_cls = bm_cls + up_cls + 1 + len(found_dirs)
+        f.seek(part_off + fat_off * 512)
+        fat_head = struct.unpack(f"<{used_cls + 4}I", f.read((used_cls + 4) * 4))
+        eq(fat_head[0], 0xFFFFFFF8, "FAT[0]")
+        eq(fat_head[1], 0xFFFFFFFF, "FAT[1]")
+        for i in range(bm_cls):
+            want = bm_cl + i + 1 if i + 1 < bm_cls else 0xFFFFFFFF
+            eq(fat_head[bm_cl + i], want, f"FAT bitmap[{i}]")
+        for i in range(up_cls):
+            want = up_cl + i + 1 if i + 1 < up_cls else 0xFFFFFFFF
+            eq(fat_head[up_cl + i], want, f"FAT upcase[{i}]")
+        eq(fat_head[root_cl], 0xFFFFFFFF, "FAT root")
+        for _, dcl in found_dirs:
+            eq(fat_head[dcl], 0, "FAT NoFatChain dir entry zero")
+        # Check last sector of FAT is zero
+        f.seek(part_off + (fat_off + fat_len - 1) * 512)
+        eq(f.read(512), b"\x00" * 512, "FAT tail zero")
+
+        # Verify Allocation Bitmap bits
+        f.seek(heap_byte_off)
+        bm_data = f.read(bm_len)
+        want_bm = bytearray(bm_len)
+        for i in range(used_cls):
+            want_bm[i // 8] |= 1 << (i % 8)
+        eq(bm_data, bytes(want_bm), "allocation bitmap exact")
+
+    if run_os_fsck:
+        if sys.platform == "darwin" and os.path.exists("/sbin/fsck_exfat") and shutil.which("hdiutil"):
+            out = run(["hdiutil", "attach", "-imagekey", "diskimage-class=CRawDiskImage",
+                       "-nomount", disk]).stdout.decode()
+            dev_root = out.splitlines()[0].split()[0]
+            try:
+                p = run(["/sbin/fsck_exfat", "-n", dev_root + "s4"], check_rc=False)
+                if p.returncode != 0:
+                    raise Failure(f"fsck_exfat failed ({p.returncode}):\n"
+                                  f"{p.stdout.decode(errors='replace')}{p.stderr.decode(errors='replace')}")
+            finally:
+                run(["hdiutil", "detach", dev_root], check_rc=False)
+        else:
+            fsck_exfat = shutil.which("fsck.exfat") or (
+                "/sbin/fsck.exfat" if os.path.exists("/sbin/fsck.exfat") else
+                "/usr/sbin/fsck.exfat" if os.path.exists("/usr/sbin/fsck.exfat") else None)
+            if fsck_exfat:
+                p4_slice = path("p4-fsck.img")
+                _extract_sparse_slice(disk, p4_slice, part_off, p4_sectors * 512)
+                try:
+                    p = run([fsck_exfat, "-n", p4_slice], check_rc=False)
+                    if p.returncode != 0:
+                        raise Failure(f"fsck.exfat failed ({p.returncode}):\n"
+                                      f"{p.stdout.decode(errors='replace')}{p.stderr.decode(errors='replace')}")
+                finally:
+                    if os.path.exists(p4_slice):
+                        os.remove(p4_slice)
+    return serial
+
+
+@test
+def test_four_partition_card():
+    """4-partition TF1 cards (p3 GIZLETVAR or GIZLETDATA, p4 0x07 exFAT):
+    open/info/check/stage/files work normally and p4 is never modified."""
+    import hashlib
+    off = P3_START * 512
+    for label in ("GIZLETVAR", "GIZLETDATA"):
+        fs_img = path(f"fourpart-{label.lower()}-fs.img")
+        mkfs(fs_img, 128 * MiB, label=label)
+        p4_start = P3_START + (128 * MiB // 512)
+        p4_sectors = 64 * MiB // 512
+        disk_size = (p4_start + p4_sectors) * 512
+        disk = path(f"fourpart-{label.lower()}-disk.img")
+        make_disk(disk, fs_img, disk_size, p4=(0x07, p4_start, p4_sectors))
+        # Write recognizable non-zero sentinel bytes across p4 and p1/p2.
+        p4_sentinel = os.urandom(1 * MiB)
+        with open(disk, "r+b") as f:
+            f.seek(p4_start * 512)
+            f.write(p4_sentinel)
+            f.seek(disk_size - 4096)
+            f.write(b"\x5A\xA5" * 2048)
+            f.seek(0)
+            mbr_before = f.read(512)
+            f.seek(p4_start * 512)
+            p4_before_sha = hashlib.sha256(f.read(p4_sectors * 512)).hexdigest()
+
+        r = gc("open", dev=disk, offset=off)
+        eq((r["state"], r["writable"], r["uuid"]), ("clean", True, UUID))
+        eq(gc("check", dev=disk, offset=off), {"ok": True, "problems": []})
+        info = gc("info", dev=disk, offset=off)
+        eq(info["profiles"], [{"id": PROFILE, "name": "Xiao Ming"}])
+
+        # Stage + put + get + rm in a serve session on the 4-partition card.
+        d = fresh_dir(f"fourpart-{label.lower()}")
+        pkg = package(d, "io.gizlet.demo-1.0.0-aarch64-unknown-linux-gnu-lite.gzl", 65536, 41)
+        src_dir = os.path.join(d, "Saves")
+        make_host_tree(d, {"Saves/s1.bin": b"save-data" * 500, "Saves/del.txt": b"gone"})
+        s = Serve(disk, off)
+        s.request("stage", plan=plan_for([pkg]), files=[pkg], dirs=[])
+        s.request("put", src=src_dir, path=HOME)
+        s.request("rm", path=HOME + "/Saves/del.txt")
+        out = os.path.join(d, "out")
+        s.request("get", path=HOME + "/Saves", dest=out)
+        eq(os.listdir(out), ["s1.bin"])
+        eq(s.request("close")[0]["check"], {"ok": True, "problems": []})
+        eq(s.finish(), 0)
+        fsck(disk, off)
+
+        # Plain grow on an existing 4-partition card is a safe no-op.
+        gr = gc("grow", dev=disk)
+        eq((gr["grown"], gr["sectors"]), (False, 128 * MiB // 512))
+
+        # Verify MBR and every byte of p4 are 100% preserved.
+        with open(disk, "rb") as f:
+            eq(f.read(512), mbr_before, f"{label}: MBR untouched")
+            f.seek(p4_start * 512)
+            eq(hashlib.sha256(f.read(p4_sectors * 512)).hexdigest(), p4_before_sha,
+               f"{label}: p4 completely untouched")
+        os.remove(disk)
+        os.remove(fs_img)
+
+
+@test
+def test_invalid_mbr_p4_rejected():
+    """Invalid, out-of-bounds, or overlapping MBR entry 4 is rejected by both
+    open and grow without modifying a single byte."""
+    fs_img = path("badp4-fs.img")
+    mkfs(fs_img, 128 * MiB, label="GIZLETVAR")
+    p3_sectors = 128 * MiB // 512
+    p3_end = P3_START + p3_sectors
+    disk_sectors = p3_end + (64 * MiB // 512)
+    disk_size = disk_sectors * 512
+    off = P3_START * 512
+    disk = path("badp4-disk.img")
+
+    def write_custom_mbr(p4_bytes):
+        make_disk(disk, fs_img, disk_size)
+        with open(disk, "r+b") as f:
+            raw = bytearray(f.read(512))
+            raw[494:510] = p4_bytes
+            f.seek(0)
+            f.write(raw)
+        return sha256_file(disk)
+
+    def entry(ptype, start, sectors):
+        e = bytearray(16)
+        e[4] = ptype
+        struct.pack_into("<II", e, 8, start, sectors)
+        return bytes(e)
+
+    bad_cases = [
+        ("overlap-p3-middle", entry(0x07, P3_START + 1000, 4096)),
+        ("overlap-p3-edge", entry(0x07, p3_end - 1, 4096)),
+        ("overlap-p1", entry(0x07, 40000, 4096)),
+        ("before-p3-gap", entry(0x07, 2048, 4096)),
+        ("past-disk-end", entry(0x07, p3_end, (64 * MiB // 512) + 1)),
+        ("zero-sectors", entry(0x07, p3_end, 0)),
+        ("zero-start", entry(0x07, 0, 4096)),
+        ("type0-nonzero", entry(0x00, p3_end, 4096)),
+    ]
+    for name, e4 in bad_cases:
+        before = write_custom_mbr(e4)
+        gc("open", dev=disk, offset=off, ok="invalid")
+        gc("grow", dev=disk, ok="invalid")
+        gc("grow", {"target_bytes": 128 * MiB, "create_exfat_p4": True}, dev=disk, ok="invalid")
+        eq(sha256_file(disk), before, f"{name} wrote nothing")
+
+    # Non-0x07 p4 type (e.g. 0x05 extended, 0x83 Linux, 0xee GPT) is rejected by
+    # open and by grow --create-exfat-p4.
+    for ptype in (0x05, 0x83, 0xEE):
+        before = write_custom_mbr(entry(ptype, p3_end, 4096))
+        gc("open", dev=disk, offset=off, ok="invalid")
+        gc("grow", {"target_bytes": 128 * MiB, "create_exfat_p4": True}, dev=disk, ok="invalid")
+        eq(sha256_file(disk), before, f"type {ptype:#x} wrote nothing")
+
+    os.remove(disk)
+    os.remove(fs_img)
+
+
+@test
+def test_grow_capped_and_exfat_p4():
+    """Capped p3 growth (--target-bytes / JSON) and exFAT p4 creation
+    (--create-exfat-p4 / JSON) across all cluster-size tiers."""
+    import hashlib
+    off = P3_START * 512
+    fs128 = path("cache-image128-var.img")
+    if not os.path.exists(fs128):
+        mkfs(fs128, 128 * MiB, label="GIZLETVAR")
+
+    # 1. Capped p3 grow WITHOUT p4: CLI flag (after grow) + unaligned target aligns down to 1 MiB.
+    disk = grow_disk("grow-cap.img", 4 * GiB, fs_source=fs128)
+    r = gc("grow", dev=disk, extra=["--target-bytes", str(512 * MiB + 123456)])
+    eq((r["grown"], r["sectors"]), (True, 512 * MiB // 512))
+    check("p4_created" not in r, "no p4 fields when create_exfat_p4 not requested")
+    with open(disk, "rb") as f:
+        mbr_bytes = f.read(512)
+    eq(mbr_bytes[494:510], b"\x00" * 16, "entry 4 stays zero")
+    fsck(disk, off)
+    nums = fs_numbers(disk, off)
+    eq(nums["Block count"], r["blocks"])
+    # Compare with resize2fs on the exact 512 MiB partition.
+    ref = path("grow-cap-ref.img")
+    with open(ref, "wb") as out:
+        out.truncate(512 * MiB)
+    with open(fs128, "rb") as s, open(ref, "r+b") as out:
+        out.write(s.read())
+    run([tool("resize2fs"), "-f", ref])
+    fsck(ref)
+    eq(fs_numbers(ref, 0), nums, "capped grow matches resize2fs")
+    os.remove(ref)
+    # Growing again with the same target does nothing.
+    eq(gc("grow", {"target_bytes": 512 * MiB}, dev=disk)["grown"], False)
+    # Now add p4 on top of the already-grown p3 (grown=False, p4_created=True).
+    r2 = gc("grow", dev=disk, extra=["--target-bytes=536870912", "--create-exfat-p4"])
+    eq((r2["grown"], r2["p4_created"], r2["sectors"]), (False, True, 512 * MiB // 512))
+    eq(r2["p4_start"], P3_START + 512 * MiB // 512)
+    eq(r2["p4_sectors"], (4 * GiB // 512) - r2["p4_start"])
+    verify_exfat_p4(disk, r2["p4_start"], r2["p4_sectors"])
+    os.remove(disk)
+
+    # 2. Capped p3 grow WITH --create-exfat-p4 across all 3 cluster-size tiers
+    #    (4 KiB < 256 MiB, 32 KiB < 32 GiB, 128 KiB >= 32 GiB), with reused-card garbage.
+    tiers = [
+        ("p4-4k.img", 1 * GiB, 512 * MiB, "cli-after"),
+        ("p4-32k.img", 4 * GiB, 1536 * MiB, "json"),
+        ("p4-128k.img", 40 * GiB, 4096 * MiB, "cli-before"),
+    ]
+    serials = []
+    notes = []
+    for name, disk_sz, target_p3, style in tiers:
+        disk = grow_disk(name, disk_sz, fs_source=fs128)
+        expect_p4_start = P3_START + target_p3 // 512
+        expect_p4_sectors = (disk_sz // 512) // 2048 * 2048 - expect_p4_start
+        # Dirty the future p4 boot/FAT/heap regions to prove reused SD cards are scrubbed.
+        with open(disk, "r+b") as f:
+            f.seek(expect_p4_start * 512)
+            f.write(b"\xA5" * (8 * MiB))
+        if style == "cli-after":
+            p = run([BIN, "--device", disk, "grow", "--target-bytes", str(target_p3),
+                     "--create-exfat-p4"])
+            r = json.loads(p.stdout.decode())["result"]
+        elif style == "cli-before":
+            r = gc("grow", dev=disk, extra=["--target-bytes", str(target_p3), "--create-exfat-p4"])
+        else:
+            r = gc("grow", {"target_bytes": target_p3, "create_exfat_p4": True}, dev=disk)
+        eq((r["grown"], r["sectors"], r["p4_created"]), (True, target_p3 // 512, True), name)
+        eq((r["p4_start"], r["p4_sectors"]), (expect_p4_start, expect_p4_sectors), name)
+        fsck(disk, off)
+        eq(fs_numbers(disk, off)["Block count"], r["blocks"], f"{name} block count")
+        serial = verify_exfat_p4(disk, r["p4_start"], r["p4_sectors"])
+        serials.append(serial)
+
+        # Idempotent 2nd call leaves p3 and p4 untouched.
+        with open(disk, "rb") as f:
+            f.seek(r["p4_start"] * 512)
+            p4_head_before = f.read(64 * 1024)
+        r_again = gc("grow", {"target_bytes": target_p3, "create_exfat_p4": True}, dev=disk)
+        eq((r_again["grown"], r_again["p4_created"], r_again["p4_start"], r_again["p4_sectors"]),
+           (False, False, expect_p4_start, expect_p4_sectors), f"{name} idempotent")
+        with open(disk, "rb") as f:
+            f.seek(r["p4_start"] * 512)
+            eq(f.read(64 * 1024), p4_head_before, f"{name} idempotent p4 preserved")
+
+        # Open and write to p3 on the newly created 4-partition card; p4 stays intact.
+        src = path("p4-put.txt")
+        with open(src, "w") as f:
+            f.write(f"on {name}")
+        gc("put", {"src": src, "path": HOME}, dev=disk, offset=off)
+        fsck(disk, off)
+        with open(disk, "rb") as f:
+            f.seek(r["p4_start"] * 512)
+            eq(f.read(64 * 1024), p4_head_before, f"{name} p4 untouched by p3 write")
+        notes.append(f"{disk_sz // GiB}GiB(p3={target_p3 // MiB}M,p4={expect_p4_sectors // 2048}M)")
+        os.remove(disk)
+
+    eq(len(set(serials)), len(serials), f"unique exFAT volume serials: {serials}")
+
+    # 3. Validation errors & edge cases write nothing.
+    disk = grow_disk("grow-err.img", 600 * MiB, fs_source=fs128)
+    before = sha256_file(disk)
+    # create_exfat_p4 without target_bytes
+    gc("grow", {"create_exfat_p4": True}, dev=disk, ok="invalid")
+    gc("grow", dev=disk, extra=["--create-exfat-p4"], ok="invalid")
+    # target_bytes < 1 MiB (e.g. MiB/bytes confusion) or bad types / unknown keys / duplicates
+    gc("grow", {"target_bytes": 2048}, dev=disk, ok="invalid")
+    gc("grow", {"target_bytes": -1}, dev=disk, ok="invalid")
+    gc("grow", {"target_bytes": 1.5}, dev=disk, ok="invalid")
+    gc("grow", {"target_bytes": "2048"}, dev=disk, ok="invalid")
+    gc("grow", {"create_exfat_p4": "yes", "target_bytes": 256 * MiB}, dev=disk, ok="invalid")
+    gc("grow", {"unknown_key": 1}, dev=disk, ok="invalid")
+    gc("grow", {"target_bytes": 256 * MiB}, dev=disk, extra=["--target-bytes", str(256 * MiB)],
+       ok="invalid")
+    gc("grow", {"target_bytes": 256 * MiB, "create_exfat_p4": True}, dev=disk,
+       extra=["--create-exfat-p4"], ok="invalid")
+    # Not enough room for p4 (600 MiB disk - 336 MiB - 256 MiB = 8 MiB < 16 MiB minimum)
+    e = gc("grow", {"target_bytes": 256 * MiB, "create_exfat_p4": True}, dev=disk, ok="no_space")
+    eq(e["needed"], 16 * MiB)
+    eq(e["free"], 8 * MiB)
+    # CLI usage errors (exit code 2): grow flags on non-grow command, non-positive target
+    for bad_args in (["--device", disk, "--target-bytes", str(256 * MiB), "open"],
+                     ["--device", disk, "--create-exfat-p4", "info"],
+                     ["--device", disk, "grow", "--target-bytes", "0"],
+                     ["--device", disk, "grow", "--target-bytes"]):
+        p = run([BIN] + bad_args, check_rc=False)
+        eq(p.returncode, 2, f"usage error for {bad_args}")
+    eq(sha256_file(disk), before, "all rejected grow calls wrote nothing")
+
+    # 4. Read-back verify failure inside p4 fails BEFORE publishing MBR entry 4.
+    disk_v = grow_disk("grow-p4-verify.img", 1 * GiB, fs_source=fs128)
+    p4_off = (P3_START + 256 * MiB // 512) * 512
+    env = dict(os.environ, GIZLET_CARD_TEST_DROP_WRITES_FROM=str(p4_off))
+    e = gc("grow", {"target_bytes": 256 * MiB, "create_exfat_p4": True},
+           dev=disk_v, ok="verify", env=env)
+    eq(e["offset"], p4_off, f"p4 verify offset: {e}")
+    with open(disk_v, "rb") as f:
+        eq(f.read(512)[494:510], b"\x00" * 16, "MBR entry 4 not written after p4 verify failure")
+    os.remove(disk_v)
+    os.remove(disk)
+    return "; ".join(notes)
 
 
 @test

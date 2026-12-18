@@ -2696,6 +2696,66 @@ def test_crash_schema5_asset_ops():
     return f"add {n_add} writes; replace {n_rep} writes; remove {n_rm} writes"
 
 
+@test
+def test_install_four_partition_preserves_p4():
+    """install, update, and uninstall on a 4-partition storage-v2 card (p3
+    GIZLETVAR + p4 0x07 exFAT) never overwrite a single byte of p4."""
+    fs_img = lib.path("inst4-fs.img")
+    lib.mkfs(fs_img, 128 * MiB, label="GIZLETVAR")
+    with open(lib.path("boot-profile"), "w") as f:
+        f.write(PROFILE + "\n")
+    lib.debugfs(fs_img, ["mkdir /device/packages", f"mkdir /{APPS}", "mkdir /device/store",
+                         f"write {lib.path('boot-profile')} /device/boot-profile"], write=True)
+    disk = lib.path("inst4-disk.img")
+    lib.make_disk(disk, fs_img, 1 * lib.GiB)
+    gr = lib.gc("grow", {"target_bytes": 256 * MiB, "create_exfat_p4": True}, dev=disk)
+    eq((gr["grown"], gr["p4_created"]), (True, True))
+    p4_off = gr["p4_start"] * 512
+    p4_len = gr["p4_sectors"] * 512
+    # Snapshot full p4 SHA-256 before any ext4 operations.
+    h = hashlib.sha256()
+    with open(disk, "rb") as f:
+        f.seek(p4_off)
+        rem = p4_len
+        while rem > 0:
+            chunk = f.read(min(rem, 4 * MiB))
+            h.update(chunk)
+            rem -= len(chunk)
+    p4_before = h.hexdigest()
+
+    off = lib.P3_START * 512
+    app = "io.gizlet.fourpart"
+    p1 = package(app, "1.0.0")
+    p2 = package(app, "2.0.0")
+    f1 = write_pkg(f"{app}-1.0.0.gzl", p1)
+    f2 = write_pkg(f"{app}-2.0.0.gzl", p2)
+    origin = {"repo": "github.com/gizlet/fourpart", "repository_id": 42, "channel": "stable"}
+    r1 = lib.gc("install", {"app": app, "src": f1, "size": len(p1), "sha256": sha(p1),
+                            "origin": origin, "favorite": True}, dev=disk, offset=off)
+    eq((r1["id"], r1["version"], r1["replaced"], r1["starred"]), (app, "1.0.0", None, True))
+    r2 = lib.gc("install", {"app": app, "src": f2, "size": len(p2), "sha256": sha(p2),
+                            "origin": origin}, dev=disk, offset=off)
+    eq((r2["id"], r2["version"], r2["replaced"]), (app, "2.0.0", "1.0.0"))
+    info = lib.gc("info", dev=disk, offset=off)
+    eq([p["id"] for p in info["packages"]], [app])
+    r3 = lib.gc("uninstall", {"app": app}, dev=disk, offset=off)
+    eq(r3["removed"], True)
+    lib.fsck(disk, off)
+
+    # Confirm p4 is 100% byte-for-byte identical.
+    h2 = hashlib.sha256()
+    with open(disk, "rb") as f:
+        f.seek(p4_off)
+        rem = p4_len
+        while rem > 0:
+            chunk = f.read(min(rem, 4 * MiB))
+            h2.update(chunk)
+            rem -= len(chunk)
+    eq(h2.hexdigest(), p4_before, "p4 completely preserved across install/update/uninstall")
+    os.remove(disk)
+    os.remove(fs_img)
+
+
 if __name__ == "__main__":
     os.makedirs(lib.WORK, exist_ok=True)
     sys.exit(lib.main())

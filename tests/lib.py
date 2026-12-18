@@ -124,7 +124,7 @@ def debugfs(img, cmds, offset=0, write=False):
     return run(args).stdout.decode(errors="replace")
 
 
-def mkfs(img, size, features=FEATURES, uuid=UUID):
+def mkfs(img, size, features=FEATURES, uuid=UUID, label="GIZLETDATA"):
     """A data filesystem made like the image's, with its directories and a
     profile with a home folder."""
     with open(img, "wb") as f:
@@ -133,7 +133,7 @@ def mkfs(img, size, features=FEATURES, uuid=UUID):
     run([tool("mke2fs"), "-q", "-F", "-t", "ext4", "-b", "4096", "-i", "65536",
          "-I", "256", "-O", features, "-U", uuid, "-E",
          f"hash_seed={HASH_SEED},root_owner=0:0,lazy_itable_init=1",
-         "-L", "GIZLETDATA", img], env=env)
+         "-L", label, img], env=env)
     ini = path("profile.ini")
     with open(ini, "w") as f:
         f.write("name = Xiao Ming\ncreated = 1700000000\n")
@@ -155,13 +155,17 @@ def mbr(parts, signature=0x36335030):
     return bytes(b)
 
 
-def make_disk(img, fs_img, disk_size, start=P3_START):
-    """A whole-disk image with the card's layout and fs_img as partition 3."""
+def make_disk(img, fs_img, disk_size, start=P3_START, p4=None):
+    """A whole-disk image with the card's layout and fs_img as partition 3.
+    When p4=(type, start, sectors) is given, writes MBR entry 4 as well."""
     fs_size = os.path.getsize(fs_img)
+    parts = [(0x0E, 32768, 131072), (0x83, 163840, 524288),
+             (0x83, start, fs_size // 512)]
+    if p4 is not None:
+        parts.append(p4)
     with open(img, "wb") as f:
         f.truncate(disk_size)
-        f.write(mbr([(0x0E, 32768, 131072), (0x83, 163840, 524288),
-                     (0x83, start, fs_size // 512)]))
+        f.write(mbr(parts))
         f.seek(start * 512)
         with open(fs_img, "rb") as src:
             while True:
@@ -209,7 +213,7 @@ def fsck(img, offset=0, fix=False):
     out = p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace")
     if not fix:
         lines = [l for l in out.splitlines()
-                 if l and not l.startswith(("e2fsck ", "Pass ", "GIZLETDATA: "))]
+                 if l and not l.startswith(("e2fsck ", "Pass ", "GIZLETDATA: ", "GIZLETVAR: "))]
         if p.returncode != 0 or lines:
             raise Failure(f"e2fsck -fn is not clean ({p.returncode}):\n{out}")
     return p.returncode, out
