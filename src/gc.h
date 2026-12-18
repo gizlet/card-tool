@@ -16,7 +16,7 @@
 #include "ext2fs/ext2fs.h"
 #include "cJSON.h"
 
-#define GC_VERSION "0.6.0"
+#define GC_VERSION "0.7.0"
 #define GC_DATA_UUID "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
 
 /*
@@ -175,8 +175,29 @@ struct gc_options {
 	long long offset;
 	int has_offset;
 	int any_uuid;
+	long long target_bytes;		/* > 0 when --target-bytes (grow) */
+	int has_target_bytes;
+	int create_exfat_p4;		/* 1 when --create-exfat-p4 (grow) */
 };
 extern struct gc_options gc_opt;
+
+/* ---- MBR partition table validation (card.c) ---- */
+struct gc_mbr_part {
+	unsigned char type;
+	unsigned long long start;	/* LBA sectors */
+	unsigned long long sectors;	/* sector count */
+};
+struct gc_mbr {
+	struct gc_mbr_part p[4];
+	int valid_sig;
+};
+int gc_mbr_parse(const unsigned char mbr[512], long long disk_bytes,
+		 struct gc_mbr *out);
+
+/* ---- exfat.c: minimal exFAT formatter for TF1 partition 4 ---- */
+#define EXFAT_MIN_SECTORS 32768LL	/* 16 MiB minimum p4 size */
+int exfat_format(long long start_sector, long long volume_sectors,
+		 const char *label, const unsigned char mbr_seed[512]);
 
 /* ---- disk.c: the card, a file or a device, and libext2fs' io_manager ---- */
 int disk_open(void);

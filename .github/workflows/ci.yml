@@ -25,7 +25,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends e2fsprogs gcc-mingw-w64-x86-64
+          sudo apt-get install -y --no-install-recommends e2fsprogs exfatprogs gcc-mingw-w64-x86-64
       - name: Build
         run: make -j"$(nproc)"
       - name: Test

@@ -25,9 +25,14 @@ the app.
 ## The card
 
 MBR with 512-byte sectors. Partition 1 is the FAT16 boot partition
-`GIZLETBOOT`, partition 2 the SquashFS system, partition 3 the ext4 data
-filesystem `GIZLETDATA` (UUID `cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f`, 4 KiB
-blocks, `meta_bg` without `resize_inode`, `metadata_csum`, journal).
+`GIZLETBOOT` (`0x0e`), partition 2 the SquashFS system (`0x83`), partition 3
+the ext4 data/system-state filesystem (`0x83`, labeled `GIZLETDATA` on
+3-partition cards or `GIZLETVAR` on `storage-v2` 4-partition cards; UUID
+`cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f`, 4 KiB blocks, `meta_bg` without
+`resize_inode`, `metadata_csum`, journal). On 3-partition cards MBR entry 4
+is all zeros; on `storage-v2` 4-partition cards MBR entry 4 is the exFAT
+user data partition `GIZLETDATA` (type `0x07`, starting at or after the end
+of partition 3 and fitting within the disk).
 Partition 3 starts where MBR entry 3 says (LBA 688128 in today's images).
 `gizlet-card` writes only these places in it: `device/inbox/` (`stage`),
 `profiles/<id>/home/` (`put`, `rm`), for `install` and `uninstall`
@@ -35,12 +40,14 @@ Partition 3 starts where MBR entry 3 says (LBA 688128 in today's images).
 and `pending.json`, and the stars files (`profiles/<id>/launcher/inbox-stars`,
 `device/inbox-stars`), and for `asset_add` and `asset_remove` an already
 installed package under `device/packages/{apps,services}/<id>/` and
-`device/store/origins.json`; the rest it reads or leaves alone.
+`device/store/origins.json`; the rest it reads or leaves alone (and writes
+to partition 3 are windowed to partition 3 so partition 4 is never modified).
 
 ## Command line
 
 ```
 gizlet-card [--device PATH | --fd N | --handle N] [--offset BYTES] [--any-uuid] COMMAND [JSON]
+gizlet-card [--device PATH | --fd N | --handle N] [--any-uuid] grow [--target-bytes BYTES] [--create-exfat-p4] [JSON]
 gizlet-card --version
 ```
 
@@ -61,6 +68,14 @@ gizlet-card --version
   3's start (`LBA × 512`) when given a whole disk, 0 for a partition or a
   filesystem image.
 - `--any-uuid`: accept a filesystem with another UUID (tests).
+- `--target-bytes BYTES` (`grow` only): cap partition 3 growth to at most
+  `BYTES` (aligned down to 1 MiB; at least 1 MiB). May be passed before or
+  after `grow`, or as `"target_bytes"` in `grow`'s JSON argument.
+- `--create-exfat-p4` (`grow` only, requires `--target-bytes`): create MBR
+  partition 4 (`0x07`) after partition 3 filling the rest of the disk and
+  format it as exFAT labeled `GIZLETDATA` with empty `apps/` and `shared/`
+  directories. May also be passed as `"create_exfat_p4": true` in `grow`'s
+  JSON argument.
 - `COMMAND` is one operation below, or `serve`. JSON is the operation's
   arguments as one object.
 
@@ -140,7 +155,12 @@ anywhere before the last component is `forbidden`. Anything else is
 Runs implicitly before any other operation; explicit `open` is idempotent.
 It checks the ext4 magic, the UUID (unless `--any-uuid`), that the
 filesystem fits its partition (from the MBR when `--offset` is a partition
-start) and the disk, and that libext2fs supports every feature flag. When the
+start) and the disk, and that libext2fs supports every feature flag. When
+an MBR is present at sector 0 and `--offset` matches partition 3, `open`
+validates all partition entries (rejecting malformed type-0 entries,
+out-of-bounds partitions, and overlaps with `invalid`) and accepts both
+3-partition cards (entry 4 all zeros) and 4-partition `storage-v2` cards
+(entry 4 type `0x07`, starting at or after the end of partition 3). When the
 journal needs recovery (`needs_recovery`: the handheld lost power) it replays
 the journal as e2fsck does (e2fsprogs' own recovery code), which needs a
 writable card. A filesystem whose superblock checksum fails opens read-only.
@@ -640,7 +660,11 @@ filesystem.
 
 ### `grow`
 
-One-shot only, on the whole disk (no `--offset`). If partition 3 is the last
+One-shot only, on the whole disk (no `--offset`). Validates the MBR first
+(rejecting malformed, out-of-bounds, or overlapping partition entries with
+`invalid`).
+
+Without options (legacy 3-partition layout): if partition 3 is the last
 partition and more than 2048 sectors follow it, extends MBR entry 3 to the
 end of the disk (aligned down to 1 MiB, at most 2^32 − 1 sectors) and grows
 the filesystem to fill it the way gizlet/windows' `Ext4Grow` does: new
@@ -650,9 +674,32 @@ filesystem not laid out like the image's (one 32768-block group,
 meta_bg, 4 KiB blocks) keeps its size and the handheld grows it at its first
 boot. After syncing, `grow` reads back the MBR and every metadata block it
 wrote (in ascending offset order) and fails with `verify` (and `offset`) if
-any block does not match. Result: `{"grown":bool,"sectors":N,"blocks":N}` (partition 3's sectors
-and the filesystem's blocks afterwards). The tests compare the result with
-`resize2fs` on the same partition.
+any block does not match. Result: `{"grown":bool,"sectors":N,"blocks":N}`
+(partition 3's sectors and the filesystem's blocks afterwards).
+
+Optional arguments (passed via CLI flags `--target-bytes BYTES` /
+`--create-exfat-p4` or via `grow`'s JSON object
+`{"target_bytes":N,"create_exfat_p4":true}`):
+
+- `target_bytes`: cap partition 3's size to at most `N` bytes (at least
+  1 MiB; partition end aligned down to 1 MiB, never shrinking an already
+  larger partition 3), so desktop apps writing a `storage-v2` image can grow
+  partition 3 to `target_p3_mib` instead of filling the whole disk.
+- `create_exfat_p4` (boolean, requires `target_bytes`): after growing
+  partition 3 (if needed) and verifying it, formats the remaining space from
+  the 1 MiB-aligned end of partition 3 to the 1 MiB-aligned end of the disk
+  (requiring at least 16 MiB, else failing before any write with `no_space`)
+  as an exFAT filesystem labeled `GIZLETDATA` (unique random volume serial,
+  standard 5836-byte compressed Up-case table, Main + Backup boot regions,
+  and empty root `apps/` and `shared/` directories), syncs and verifies every
+  written metadata region, then publishes MBR entry 4 (type `0x07`) and
+  verifies sector 0. If a valid `0x07` partition 4 already exists, `grow`
+  leaves both partitions untouched and reports `grown: false`,
+  `p4_created: false`. Result adds `"p4_created":bool,"p4_start":N,"p4_sectors":N`.
+
+The tests compare ext4 growth with `resize2fs` on the same partition and
+verify exFAT partition 4 against the Microsoft exFAT specification plus
+`fsck_exfat` (macOS) / `fsck.exfat` (Linux).
 
 ## How writes stay safe
 
@@ -704,7 +751,7 @@ Layout:
 
 | Path | |
 | --- | --- |
-| `src/` | gizlet-card: `main.c` (command line, `serve`), `card.c` (open, check, valid flag, close), `disk.c` (devices, the io_manager), `fsx.c` (files and directories on ext4), `dirblk.c` (one directory block at a time), `op_*.c` (operations; `op_install.c` install and uninstall), `zip.c` (packages, as the launcher reads them), `json.c` and `ustr.c` (JSON and strings as serde_json and Rust treat them), `journal.c` (replay, from debugfs) |
+| `src/` | gizlet-card: `main.c` (command line, `serve`), `card.c` (MBR validation, open, check, valid flag, close), `disk.c` (devices, the io_manager), `fsx.c` (files and directories on ext4), `dirblk.c` (one directory block at a time), `op_*.c` (operations; `op_install.c` install and uninstall, `op_grow.c` partition 3 grow and partition 4 creation), `exfat.c` (pure-C exFAT formatter for partition 4), `zip.c` (packages, as the launcher reads them), `json.c` and `ustr.c` (JSON and strings as serde_json and Rust treat them), `journal.c` (replay, from debugfs) |
 | `config/` | `config.h` for the vendored e2fsprogs files, and shims for MinGW |
 | `third_party/e2fsprogs/` | the e2fsprogs 1.47.3 files gizlet-card uses, from `scripts/vendor-e2fsprogs.sh` |
 | `third_party/cjson/`, `third_party/utf8proc/`, `third_party/miniz/` | cJSON 1.7.19 (JSON), utf8proc 2.12.0 (NFC, case folding), miniz 3.1.2 (only its inflate, `tinfl`) |

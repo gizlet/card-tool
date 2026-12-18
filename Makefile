@@ -25,7 +25,7 @@ ET_SRC := $(addprefix $(E2FS)/lib/et/,com_err.c com_right.c error_message.c \
 JOURNAL_SRC := $(E2FS)/e2fsck/recovery.c $(E2FS)/e2fsck/revoke.c src/journal.c
 APP_SRC := src/main.c src/util.c src/disk.c src/host.c src/card.c src/fsx.c \
 	src/names.c src/sha256.c src/op_info.c src/op_stage.c src/op_files.c \
-	src/op_grow.c src/op_install.c src/json.c src/ustr.c src/zip.c \
+	src/op_grow.c src/exfat.c src/op_install.c src/json.c src/ustr.c src/zip.c \
 	src/dirblk.c src/stubs.c
 THIRD_SRC := third_party/cjson/cJSON.c third_party/utf8proc/utf8proc.c \
 	third_party/miniz/miniz.c

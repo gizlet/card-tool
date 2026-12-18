@@ -33,22 +33,115 @@ static void format_uuid(const unsigned char *u, char out[37])
 	out[o] = 0;
 }
 
-/* Size of the MBR partition that starts at the filesystem, 0 if none. */
-static long long partition_bytes(long long offset)
+/*
+ * Parse and validate an MBR sector. Sets out->valid_sig = 0 (and succeeds)
+ * when sector 0 has no 0x55 0xAA MBR signature. When an MBR is present,
+ * validates every active partition's bounds against disk_bytes (if known),
+ * rejects type-0 entries with stray non-zero bytes, and rejects overlapping
+ * partitions.
+ */
+int gc_mbr_parse(const unsigned char mbr[512], long long disk_bytes,
+		 struct gc_mbr *out)
 {
-	unsigned char mbr[512];
-	int i;
+	unsigned long long disk_sectors = disk_bytes > 0 ?
+		(unsigned long long) (disk_bytes / 512) : 0;
+	int i, j;
 
-	if (offset < 512 || offset % 512 || disk_read(0, mbr, 512))
-		return 0;
+	memset(out, 0, sizeof(*out));
 	if (mbr[510] != 0x55 || mbr[511] != 0xAA)
 		return 0;
+	out->valid_sig = 1;
 	for (i = 0; i < 4; i++) {
 		const unsigned char *e = mbr + 446 + 16 * i;
+		unsigned char type = e[4];
+		unsigned long long start = le32(e + 8);
+		unsigned long long sectors = le32(e + 12);
 
-		if (e[4] && (long long) le32(e + 8) * 512 == offset)
-			return (long long) le32(e + 12) * 512;
+		if (type == 0) {
+			int k;
+
+			for (k = 0; k < 16; k++)
+				if (e[k] != 0)
+					return gc_fail("invalid",
+						       "MBR partition %d has type 0 with non-zero bytes",
+						       i + 1);
+			continue;
+		}
+		if (start == 0 || sectors == 0)
+			return gc_fail("invalid",
+				       "MBR partition %d has invalid bounds",
+				       i + 1);
+		if (disk_sectors > 0 && start + sectors > disk_sectors)
+			return gc_fail("invalid",
+				       "MBR partition %d extends past the end of the disk",
+				       i + 1);
+		out->p[i].type = type;
+		out->p[i].start = start;
+		out->p[i].sectors = sectors;
 	}
+	for (i = 0; i < 4; i++) {
+		unsigned long long end_i;
+
+		if (!out->p[i].type)
+			continue;
+		end_i = out->p[i].start + out->p[i].sectors;
+		for (j = i + 1; j < 4; j++) {
+			unsigned long long end_j;
+
+			if (!out->p[j].type)
+				continue;
+			end_j = out->p[j].start + out->p[j].sectors;
+			if (out->p[i].start < end_j && out->p[j].start < end_i)
+				return gc_fail("invalid",
+					       "MBR partition %d overlaps partition %d",
+					       j + 1, i + 1);
+		}
+	}
+	return 0;
+}
+
+/*
+ * Validate the MBR (when opening a whole disk with --offset >= 512) and return
+ * the byte size of the partition starting at `offset` in *part_bytes (0 when
+ * there is no MBR or no matching partition). For a Gizlet card opened at
+ * partition 3, accepts both 3-partition cards (entry 4 all zeros) and
+ * 4-partition cards (entry 4 type 0x07 exFAT, non-overlapping after p3).
+ */
+static int check_mbr_for_offset(long long offset, long long *part_bytes)
+{
+	unsigned char mbr[512];
+	struct gc_mbr m;
+	errcode_t err;
+	int i, idx = -1;
+
+	*part_bytes = 0;
+	if (offset < 512 || offset % 512)
+		return 0;
+	err = disk_read(0, mbr, 512);
+	if (err)
+		return gc_fail_ext2(err, "reading the partition table");
+	if (gc_mbr_parse(mbr, disk_size(), &m))
+		return -1;
+	if (!m.valid_sig)
+		return 0;
+	for (i = 0; i < 4; i++) {
+		if (m.p[i].type &&
+		    m.p[i].start * 512ULL == (unsigned long long) offset) {
+			idx = i;
+			break;
+		}
+	}
+	if (idx == 2 && m.p[3].type != 0) {
+		if (m.p[3].type != 0x07)
+			return gc_fail("invalid",
+				       "MBR partition 4 has unsupported type 0x%02x (expected 0x07)",
+				       m.p[3].type);
+		if (m.p[3].start < m.p[2].start + m.p[2].sectors)
+			return gc_fail("invalid",
+				       "MBR partition 4 starts before the end of partition 3");
+	}
+	if (idx >= 0)
+		*part_bytes = (long long) (m.p[idx].sectors * 512ULL);
 	return 0;
 }
 
@@ -113,7 +206,8 @@ int card_open(void)
 		return gc_fail("invalid", "bad block size");
 	fs_bytes = (long long) (((unsigned long long) blocks_hi << 32 | blocks_lo)
 				<< (10 + log_bs));
-	part = partition_bytes(gc_opt.offset);
+	if (check_mbr_for_offset(gc_opt.offset, &part))
+		return -1;
 	if (part && fs_bytes > part)
 		return gc_fail("invalid",
 			       "the filesystem (%lld bytes) is larger than its partition (%lld bytes)",

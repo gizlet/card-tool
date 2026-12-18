@@ -19,6 +19,7 @@
 
 static const char usage[] =
 	"usage: gizlet-card [--device PATH | --fd N | --handle N] [--offset BYTES] [--any-uuid] COMMAND [JSON]\n"
+	"       gizlet-card [--device PATH | --fd N | --handle N] [--any-uuid] grow [--target-bytes BYTES] [--create-exfat-p4] [JSON]\n"
 	"       gizlet-card --version\n"
 	"\n"
 	"Reads and writes the ext4 data partition of a Gizlet OS card.\n"
@@ -245,11 +246,35 @@ static int run(int argc, char **argv)
 		const char *a = argv[i];
 
 		if (command) {
-			if (json) {
+			if (!strcmp(command, "grow") &&
+			    !strcmp(a, "--target-bytes") && i + 1 < argc) {
+				if (parse_number(argv[++i], &v) || v <= 0) {
+					fputs(usage, stderr);
+					return 2;
+				}
+				gc_opt.target_bytes = v;
+				gc_opt.has_target_bytes = 1;
+			} else if (!strcmp(command, "grow") &&
+				   !strncmp(a, "--target-bytes=", 15)) {
+				if (parse_number(a + 15, &v) || v <= 0) {
+					fputs(usage, stderr);
+					return 2;
+				}
+				gc_opt.target_bytes = v;
+				gc_opt.has_target_bytes = 1;
+			} else if (!strcmp(command, "grow") &&
+				   !strcmp(a, "--create-exfat-p4")) {
+				gc_opt.create_exfat_p4 = 1;
+			} else if (!strcmp(command, "grow") && a[0] == '-') {
 				fputs(usage, stderr);
 				return 2;
+			} else {
+				if (json) {
+					fputs(usage, stderr);
+					return 2;
+				}
+				json = a;
 			}
-			json = a;
 		} else if (!strcmp(a, "--device") && i + 1 < argc) {
 			gc_opt.device = argv[++i];
 		} else if (!strncmp(a, "--device=", 9)) {
@@ -276,6 +301,22 @@ static int run(int argc, char **argv)
 			}
 			gc_opt.offset = v;
 			gc_opt.has_offset = 1;
+		} else if (!strcmp(a, "--target-bytes") && i + 1 < argc) {
+			if (parse_number(argv[++i], &v) || v <= 0) {
+				fputs(usage, stderr);
+				return 2;
+			}
+			gc_opt.target_bytes = v;
+			gc_opt.has_target_bytes = 1;
+		} else if (!strncmp(a, "--target-bytes=", 15)) {
+			if (parse_number(a + 15, &v) || v <= 0) {
+				fputs(usage, stderr);
+				return 2;
+			}
+			gc_opt.target_bytes = v;
+			gc_opt.has_target_bytes = 1;
+		} else if (!strcmp(a, "--create-exfat-p4")) {
+			gc_opt.create_exfat_p4 = 1;
 		} else if (!strcmp(a, "--any-uuid")) {
 			gc_opt.any_uuid = 1;
 		} else if (!strcmp(a, "--version")) {
@@ -293,6 +334,11 @@ static int run(int argc, char **argv)
 	}
 	if (!command || (gc_opt.device != NULL) + (gc_opt.fd >= 0) +
 			(gc_opt.handle >= 0) > 1) {
+		fputs(usage, stderr);
+		return 2;
+	}
+	if ((gc_opt.has_target_bytes || gc_opt.create_exfat_p4) &&
+	    strcmp(command, "grow")) {
 		fputs(usage, stderr);
 		return 2;
 	}
