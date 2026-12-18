@@ -16,7 +16,7 @@
 #include "ext2fs/ext2fs.h"
 #include "cJSON.h"
 
-#define GC_VERSION "0.7.0"
+#define GC_VERSION "0.7.1"
 #define GC_DATA_UUID "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
 
 /*
@@ -50,6 +50,7 @@ struct gc_error {
 	long long needed, free;
 	int has_offset;			/* verify with byte offset on the card */
 	long long offset;
+	int from_fs;			/* set by gc_fail_ext2 (not a host-side error) */
 };
 extern struct gc_error gc_err;
 
@@ -226,6 +227,7 @@ struct card {
 	int writable;			/* device_rw and state allows writes */
 	int cleared_valid;		/* this process cleared EXT2_VALID_FS */
 	int checked;			/* a check passed before the first write */
+	int write_failed;		/* a write failed with fs_errors or fs I/O */
 	__u32 features[3];		/* compat, incompat, ro_compat at open */
 };
 extern struct card card;

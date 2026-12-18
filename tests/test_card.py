@@ -2031,6 +2031,201 @@ def test_ext2_error_messages():
 
 
 @test
+def test_uninit_inode_table_dirty():
+    """Growing a card leaves new groups without EXT2_BG_INODE_ZEROED, so a
+    reused card's inode table holds stale non-zero bytes. Allocating files and
+    directories across group 0 -> group 1 must zero unused inode-table tails,
+    succeed, stay clean under e2fsck -fn, and survive a crash at any write."""
+    cached = path("cache-image128.img")
+    if not os.path.exists(cached):
+        mkfs(cached, 128 * MiB)
+    off = P3_START * 512
+    disk = grow_disk("dirty-grow.img", off + 3 * 128 * MiB, fs_source=cached)
+    # Fill the metadata and leading data area of groups 1 and 2 with 0xAA.
+    with open(disk, "r+b") as f:
+        for g in (1, 2):
+            f.seek(off + g * 32768 * 4096)
+            f.write(b"\xAA" * (256 * 4096))
+    eq(gc("grow", dev=disk)["grown"], True)
+    fsck(disk, off)
+
+    # Read group 0 free inode count and fill it up with 0-byte files via put.
+    sb = read_sb(disk, off)
+    ipg = struct.unpack_from("<I", sb, 0x28)[0]
+    isz = struct.unpack_from("<H", sb, 0x58)[0]
+    ipb = 4096 // isz
+    with open(disk, "rb") as f:
+        f.seek(off + 4096)
+        g0_fi = struct.unpack_from("<H", f.read(64), 14)[0]
+        f.seek(off + 4096 + 64)
+        g1_itable = struct.unpack_from("<I", f.read(64), 8)[0]
+    fill = fresh_dir("dirty-fill")
+    for i in range(g0_fi):
+        with open(os.path.join(fill, f"f{i:04d}"), "wb"):
+            pass
+    # Put all files individually (one directory `fill` + g0_fi - 1 files = g0_fi inodes).
+    os.remove(os.path.join(fill, f"f{g0_fi - 1:04d}"))
+    gc("put", {"src": fill, "path": HOME}, dev=disk, offset=off)
+    with open(disk, "rb") as f:
+        f.seek(off + 4096)
+        eq(struct.unpack_from("<H", f.read(64), 14)[0], 0, "group 0 inodes full")
+
+    # 0. Crash before every write on the very first crossing into group 1
+    #    (while group 1 still has INODE_UNINIT | BLOCK_UNINIT and 0xAA on disk).
+    tree = fresh_dir("dirty-tree")
+    make_host_tree(tree, {
+        "a.txt": b"hello",
+        "sub/b.txt": b"",
+        "sub/deep/c.bin": os.urandom(9000),
+    })
+    crash_img = path("dirty-crash.img")
+    n0 = 0
+    while True:
+        shutil.copyfile(disk, crash_img)
+        env = dict(os.environ, GIZLET_CARD_TEST_CRASH_AFTER=str(n0))
+        p = subprocess.run([BIN, "--device", crash_img, "--offset", str(off),
+                            "put", json.dumps({"src": tree, "path": HOME})],
+                           capture_output=True, env=env)
+        if p.returncode == 0:
+            break
+        eq(p.returncode, 99, f"dirty fresh crash exit at write {n0}: {p.stdout} {p.stderr}")
+        if sb_state(crash_img, off) & VALID_FS == 0:
+            prc, out = fsck_preen(crash_img, off)
+            check(prc in (0, 1), f"dirty fresh e2fsck -p after write {n0} returned {prc}:\n{out}")
+        fsck(crash_img, off)
+        n0 += 1
+    fsck(crash_img, off)
+
+    # 1. Cross into group 1 with a single 0-byte file (no block allocation).
+    one = path("dirty-one.txt")
+    with open(one, "wb"):
+        pass
+    gc("put", {"src": one, "path": HOME}, dev=disk, offset=off)
+    fsck(disk, off)
+    with open(disk, "rb") as f:
+        f.seek(off + 4096 + 64)
+        gd1 = f.read(64)
+        g1_flags = struct.unpack_from("<H", gd1, 18)[0]
+        g1_unused = struct.unpack_from("<H", gd1, 28)[0]
+        f.seek(off + g1_itable * 4096 + isz)
+        rest = f.read(ipg * isz - isz)
+    eq(g1_unused, ipg - 1, "one inode allocated in group 1")
+    check(g1_flags & 0x0004, f"EXT2_BG_INODE_ZEROED set on group 1: 0x{g1_flags:x}")
+    eq(rest, b"\x00" * len(rest), "entire remaining group 1 inode table zeroed")
+
+    # 2. Simulate reopening a card left by an older writer (without
+    #    EXT2_BG_INODE_ZEROED) whose unused tail in group 1's inode table still
+    #    contains 0xAA, then create a nested directory tree and crash-test it.
+    debugfs(disk, [f"set_bg 1 flags {g1_flags & ~0x0004}", "set_bg 1 checksum calc"], off, write=True)
+    with open(disk, "r+b") as f:
+        f.seek(off + g1_itable * 4096 + isz)
+        f.write(b"\xAA" * (ipg * isz - isz))
+    snap = path("dirty-snap.img")
+    shutil.copyfile(disk, snap)
+    gc("put", {"src": tree, "path": HOME}, dev=disk, offset=off)
+    fsck(disk, off)
+    with open(disk, "rb") as f:
+        f.seek(off + 4096 + 64)
+        gd1 = f.read(64)
+        g1_flags2 = struct.unpack_from("<H", gd1, 18)[0]
+        g1_used = ipg - struct.unpack_from("<H", gd1, 28)[0]
+        check(1 < g1_used < ipb, f"unexpected g1_used={g1_used}")
+        f.seek(off + g1_itable * 4096 + g1_used * isz)
+        tail = f.read(ipg * isz - g1_used * isz)
+    check(g1_flags2 & 0x0004, f"EXT2_BG_INODE_ZEROED restored on group 1: 0x{g1_flags2:x}")
+    eq(tail, b"\x00" * len(tail), "unused group 1 inode-table tail zeroed")
+
+    # 3. Crash before every write while crossing into the dirty partial block.
+    step = int(os.environ.get("GC_TEST_CRASH_STEP", "1"))
+    n = 0
+    while True:
+        shutil.copyfile(snap, crash_img)
+        env = dict(os.environ, GIZLET_CARD_TEST_CRASH_AFTER=str(n))
+        p = subprocess.run([BIN, "--device", crash_img, "--offset", str(off),
+                            "put", json.dumps({"src": tree, "path": HOME})],
+                           capture_output=True, env=env)
+        if p.returncode == 0:
+            break
+        eq(p.returncode, 99, f"dirty crash exit at write {n}: {p.stdout} {p.stderr}")
+        if sb_state(crash_img, off) & VALID_FS == 0:
+            prc, out = fsck_preen(crash_img, off)
+            check(prc in (0, 1), f"dirty e2fsck -p after write {n} returned {prc}:\n{out}")
+        fsck(crash_img, off)
+        n += step
+    fsck(crash_img, off)
+    os.remove(crash_img)
+    os.remove(snap)
+
+    # 4. Reusing a deleted inode that had a non-zero i_generation for a new dir.
+    small = base_fs("reuse-gen.img")
+    old_file = path("old-gen.txt")
+    with open(old_file, "w") as f:
+        f.write("x")
+    gc("put", {"src": old_file, "path": HOME}, dev=small)
+    debugfs(small, [f"set_inode_field /{HOME}/old-gen.txt generation 0x12345678"], write=True)
+    fsck(small)
+    gc("rm", {"path": f"{HOME}/old-gen.txt"}, dev=small)
+    new_dir = fresh_dir("new-gen")
+    make_host_tree(new_dir, {"x": b"ok"})
+    gc("put", {"src": new_dir, "path": HOME}, dev=small)
+    fsck(small)
+    os.remove(small)
+    # 5. Also verify crossing a block boundary (ipb inodes) inside group 1.
+    many = fresh_dir("dirty-many")
+    for i in range(ipb + 2):
+        with open(os.path.join(many, f"m{i:02d}"), "wb") as f:
+            f.write(b"z")
+    gc("put", {"src": many, "path": HOME}, dev=disk, offset=off)
+    fsck(disk, off)
+    os.remove(disk)
+    return f"g1_used={g1_used}, {n0}+{n} crash points"
+
+
+@test
+def test_write_failure_keeps_valid_clear():
+    """If a write fails with fs_errors after EXT2_VALID_FS was cleared, further
+    writes in the session are refused and close leaves EXT2_VALID_FS cleared so
+    the handheld runs e2fsck -p."""
+    img = base_fs("write-fail.img")
+    # Put a directory and find its block, then corrupt it on disk after opening.
+    sub = fresh_dir("wf-sub")
+    gc("put", {"src": sub, "path": HOME}, dev=img)
+    out = run([tool("debugfs"), "-R", f"blocks /{HOME}/wf-sub", img]).stdout.decode().strip()
+    dir_blk = int(out.split()[0])
+    a = path("wf-a.txt")
+    b = path("wf-b.txt")
+    with open(a, "w") as f:
+        f.write("a")
+    with open(b, "w") as f:
+        f.write("b")
+    # Clear EXT2_VALID_FS via stage (which does not walk HOME or populate
+    # card.fs's block cache with wf-sub), then corrupt wf-sub on disk.
+    s = Serve(img)
+    s.request("open")
+    s.request("stage", plan=None, files=[], dirs=[])
+    # Corrupt wf-sub's directory block on disk after card.check already ran,
+    # then restore it before close so card_check passes and card.write_failed is
+    # what keeps EXT2_VALID_FS cleared.
+    with open(img, "r+b") as f:
+        f.seek(dir_blk * 4096)
+        saved_blk = f.read(4096)
+        f.seek(dir_blk * 4096)
+        f.write(b"\xFF" * 4096)
+    s.request("put", ok="fs_errors", src=b, path=f"{HOME}/wf-sub")
+    st, _ = s.request("open")
+    eq((st["state"], st["writable"]), ("errors", False))
+    s.request("put", ok="fs_errors", src=b, path=HOME)
+    with open(img, "r+b") as f:
+        f.seek(dir_blk * 4096)
+        f.write(saved_blk)
+    cr, _ = s.request("close")
+    eq(cr["check"]["ok"], True, "card_check passes after restoring block")
+    eq(s.finish(), 0)
+    eq(sb_state(img) & VALID_FS, 0, "EXT2_VALID_FS stays cleared after fs_errors")
+    os.remove(img)
+
+
+@test
 def test_real_image():
     if not IMAGE:
         return "skipped (no GC_IMAGE)"

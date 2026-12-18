@@ -653,10 +653,11 @@ symbolic link itself, never what it points to); never the home folder. →
 ### `close`
 
 If this process cleared `EXT2_VALID_FS`: writes out everything, runs
-`check`, sets `EXT2_VALID_FS` again if the check passed, and closes. →
-`{"check":{"ok":bool,"problems":[...]}}`. When the check fails the valid
-flag stays cleared, so the handheld runs `e2fsck -p` before it mounts the
-filesystem.
+`check`, sets `EXT2_VALID_FS` again if the check passed and no write operation
+failed with a filesystem or I/O error, and closes. →
+`{"check":{"ok":bool,"problems":[...]}}`. When the check fails or a write
+operation failed with a filesystem or I/O error, the valid flag stays cleared,
+so the handheld runs `e2fsck -p` before it mounts the filesystem.
 
 ### `grow`
 
