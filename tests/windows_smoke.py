@@ -203,6 +203,8 @@ def install_tests(card, work, summary):
                (app, version, 6, None, True), f"install {app}: {r}")
         summary["apps"][app] = want
     summary["origins"]["io.gizlet.smoke-one"] = origin["repo"]
+    expect(card.run("uninstall", {"app": "io.gizlet.smoke-rt", "kind": "runtime"}, ok=False)["code"] == "invalid",
+           "referenced runtime uninstall rejected")
     # An update, in serve, where the request number and the app's ID differ.
     pkg = os.path.join(work, "apps", "one-1.1.0.gzl")
     data, want, total = write_app_package(pkg, "io.gizlet.smoke-one", "1.1.0")
@@ -215,20 +217,24 @@ def install_tests(card, work, summary):
     ])
     expect((results[0]["id"], results[0]["replaced"]) == ("io.gizlet.smoke-one", "1.0.0"),
            f"update: {results[0]}")
-    expect(results[1] == {"removed": True, "gc_runtimes": ["io.gizlet.smoke-rt"]} and
+    expect(results[1] == {"removed": True} and
            results[2] == {"removed": False},
            f"uninstall: {results[1:3]}")
     expect(progress, "install progress")
     summary["apps"]["io.gizlet.smoke-one"] = want
     del summary["apps"]["io.gizlet.smoke-two"]
     summary["removed_apps"].append("io.gizlet.smoke-two")
-    del summary["runtimes"]["io.gizlet.smoke-rt"]
-    summary["removed_runtimes"].append("io.gizlet.smoke-rt")
     pkgs = {p["id"]: p for p in results[3]["packages"]}
-    expect(set(pkgs) == {"io.gizlet.smoke-one"} and pkgs["io.gizlet.smoke-one"]["bytes"] == total,
+    expect(set(pkgs) == {"io.gizlet.smoke-one", "io.gizlet.smoke-rt"} and
+           pkgs["io.gizlet.smoke-one"]["bytes"] == total and
+           pkgs["io.gizlet.smoke-rt"]["dependents"] == [],
            f"info packages: {[(p['id'], p['bytes']) for p in pkgs.values()]}, {total} bytes expected")
     expect(results[3]["boot_profile"] == PROFILE, f"boot_profile: {results[3]['boot_profile']}")
     expect(results[3]["origins"]["io.gizlet.smoke-one"]["version"] == "1.1.0", "origin")
+    expect(card.run("uninstall", {"app": "io.gizlet.smoke-rt", "kind": "runtime"}) == {"removed": True},
+           "explicit runtime uninstall")
+    del summary["runtimes"]["io.gizlet.smoke-rt"]
+    summary["removed_runtimes"].append("io.gizlet.smoke-rt")
 
     # Schema 4 split-asset install followed by reuse: true update on Windows.
     split_app = "io.gizlet.smoke-split"

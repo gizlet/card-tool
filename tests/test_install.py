@@ -342,14 +342,11 @@ class Pair:
         eq(theirs[0]["status"], want, f"reference outcome for {app} ({theirs[0]})")
         return ours, theirs[0]
 
-    def uninstall(self, app, removed=True, kind="app", gc_runtimes=None, expect=True):
+    def uninstall(self, app, removed=True, kind="app", expect=True):
         ours = lib.gc("uninstall", {"app": app, "kind": kind} if kind != "app" else {"app": app},
                       dev=self.img, ok=expect)
         if expect is True:
-            want_ours = {"removed": removed}
-            if gc_runtimes:
-                want_ours["gc_runtimes"] = gc_runtimes
-            eq(ours, want_ours, "uninstall result")
+            eq(ours, {"removed": removed}, "uninstall result")
         theirs = self.apply([{"op": "uninstall", "id": app, "kind": kind}], {})
         want = "done" if expect is True else "rejected"
         eq(theirs[0]["status"], want, f"reference uninstall ({theirs[0]})")
@@ -1044,7 +1041,7 @@ def test_crash_install():
 
 
 @test
-def test_schema3_runtimes_and_gc():
+def test_schema3_runtimes():
     img = base_image("s3.img", size=48 * MiB)
 
     def rt_pkg(rid, version="1.0.0", files=None, entry=None, **more):
@@ -1143,17 +1140,40 @@ def test_schema3_runtimes_and_gc():
 
     # Referenced runtime cannot be uninstalled directly; kind mismatch also fails.
     lib.gc("uninstall", {"app": "io.test.rt_base"}, dev=img, ok="invalid")
+    lib.gc("uninstall", {"app": "io.test.rt_base", "kind": "runtime"}, dev=img, ok="invalid")
+    lib.gc("uninstall", {"app": "io.test.runner", "kind": "runtime"}, dev=img, ok="invalid")
     lib.gc("uninstall", {"app": "io.test.rt_base", "kind": "app"}, dev=img, ok="invalid")
+    lib.gc("uninstall", {"app": "io.test.game1", "kind": "runtime"}, dev=img, ok="invalid")
 
-    # Removing game2 GCs only rt_extra; rt_base & runner remain for game1.
+    # Removing game2 leaves all runtimes intact (no automatic GC).
     u2 = lib.gc("uninstall", {"app": "io.test.game2"}, dev=img)
-    eq(u2, {"removed": True, "gc_runtimes": ["io.test.rt_extra"]}, "uninstall game2 GC")
+    eq(u2, {"removed": True}, "uninstall game2 leaves runtimes")
+    rts = {p["id"]: p for p in lib.gc("info", dev=img)["packages"] if p["kind"] == "runtime"}
+    eq(sorted(rts), ["io.test.rt_base", "io.test.rt_extra", "io.test.runner"],
+       "runtimes kept after game2 uninstall")
+    eq(rts["io.test.rt_extra"]["dependents"], [], "rt_extra now unreferenced")
+    eq(rts["io.test.rt_base"]["dependents"], ["io.test.game1"], "rt_base still required by game1")
+    lib.gc("uninstall", {"app": "io.test.rt_base", "kind": "runtime"}, dev=img, ok="invalid")
     lib.fsck(img)
 
-    # Removing game1 GCs both rt_base and runner.
+    # Removing the last app (game1) leaves all runtimes intact until removed explicitly.
     u1 = lib.gc("uninstall", {"app": "io.test.game1"}, dev=img)
-    eq(u1, {"removed": True, "gc_runtimes": ["io.test.rt_base", "io.test.runner"]}, "uninstall game1 GC")
-    eq([p for p in lib.gc("info", dev=img)["packages"] if p["kind"] == "runtime"], [], "all runtimes GCd")
+    eq(u1, {"removed": True}, "uninstall game1 leaves runtimes")
+    rts = {p["id"]: p for p in lib.gc("info", dev=img)["packages"] if p["kind"] == "runtime"}
+    eq(sorted(rts), ["io.test.rt_base", "io.test.rt_extra", "io.test.runner"],
+       "runtimes kept after game1 uninstall")
+    eq({k: v["dependents"] for k, v in rts.items()},
+       {"io.test.rt_base": [], "io.test.rt_extra": [], "io.test.runner": []},
+       "all runtimes unreferenced")
+    eq(json.loads(lib.cat(img, f"/{RUNTIMES}/io.test.rt_base/origin.json"))["repo"],
+       "github.com/gizlet/rt-base", "rt_base origin preserved")
+    eq(lib.gc("uninstall", {"app": "io.test.runner", "kind": "runtime"}, dev=img), {"removed": True})
+    eq(lib.gc("uninstall", {"app": "io.test.rt_base", "kind": "runtime"}, dev=img), {"removed": True})
+    eq(lib.gc("uninstall", {"app": "io.test.rt_extra"}, dev=img), {"removed": True})
+    eq(lib.gc("uninstall", {"app": "io.test.rt_extra", "kind": "runtime"}, dev=img), {"removed": False})
+    eq([p for p in lib.gc("info", dev=img)["packages"] if p["kind"] == "runtime"], [],
+       "all runtimes removed explicitly")
+    lib.fsck(img)
 
     # Unreferenced runtime can be installed & directly uninstalled by kind="runtime",
     # and interrupted runtime install recovers on next op.
@@ -1206,7 +1226,8 @@ def test_runtime_equivalence():
     pair.compare()
 
     # Install Schema 3 app depending on runtime, verify referenced runtime uninstall is refused by both,
-    # then uninstall app and verify both GC the unreferenced runtime identically.
+    # then uninstall app. gizlet/os v0.7.2 still auto-GCs unreferenced runtimes on app uninstall, while
+    # gizlet-card leaves them intact until explicitly uninstalled.
     app_pkg = package("io.test.rtconsumer", "1.0.0",
                       files=[dict(name="bin/run", data=b"#!/bin/sh\necho ok\n", mode=0o100755),
                              dict(name="game.sqfs", data=b"hsqs" + b"p" * 2048)],
@@ -1216,7 +1237,12 @@ def test_runtime_equivalence():
     pair.install(write_pkg("rtconsumer.gzl", app_pkg), "io.test.rtconsumer", "1.0.0", ORIGIN)
     pair.compare()
     pair.uninstall("io.test.rtpair", kind="runtime", expect="invalid")
-    pair.uninstall("io.test.rtconsumer", gc_runtimes=["io.test.rtpair"])
+    rt_before = lib.ls_tree(img, RUNTIMES)
+    check("io.test.rtpair" in rt_before, "runtime present before consumer uninstall")
+    pair.uninstall("io.test.rtconsumer")
+    eq(lib.ls_tree(img, RUNTIMES), rt_before, "uninstalling consumer leaves runtime intact")
+    pair.compare(skip={f"{RUNTIMES}/{rel}" for rel in rt_before})
+    eq(lib.gc("uninstall", {"app": "io.test.rtpair", "kind": "runtime"}, dev=img), {"removed": True})
     pair.compare()
     return "runtime equivalence verified"
 
