@@ -1638,6 +1638,7 @@ def verify_exfat_p4(disk, p4_start, p4_sectors, expect_label="GIZLETDATA",
 
         # Subdirectories (apps/, shared/)
         found_dirs = []
+        extra_clusters = []
         pos = 96
         while pos < len(root_data) and root_data[pos] != 0:
             eq(root_data[pos], 0x85, "file entry")
@@ -1660,7 +1661,49 @@ def verify_exfat_p4(disk, p4_start, p4_sectors, expect_label="GIZLETDATA",
             eq(nhash, _exfat_name_hash(dname), f"NameHash for {dname}")
             eq((vdl, dlen), (cl_bytes, cl_bytes), f"dir size for {dname}")
             f.seek(heap_byte_off + (dcl - 2) * cl_bytes)
-            eq(f.read(cl_bytes), b"\x00" * cl_bytes, f"{dname}/ cluster is empty")
+            ddata = f.read(cl_bytes)
+            if dname == "shared":
+                # shared/ contains launcher/ -> README.md
+                lset = ddata[0:96]
+                eq(lset[0], 0x85, "launcher file entry")
+                eq(lset[1], 2, "launcher entry set count")
+                eq(struct.unpack_from("<H", lset, 2)[0], _exfat_set_csum(lset), "launcher checksum")
+                eq(struct.unpack_from("<H", lset, 4)[0], 0x0010, "launcher dir attr")
+                eq(lset[32], 0xC0, "launcher stream ext")
+                eq(lset[33], 0x03, "launcher NoFatChain")
+                eq(lset[35], 8, "launcher name len")
+                eq(struct.unpack_from("<H", lset, 36)[0], _exfat_name_hash("launcher"), "launcher NameHash")
+                lcl = struct.unpack_from("<I", lset, 52)[0]
+                eq(lset[66:66 + 16].decode("utf-16le"), "launcher", "launcher name")
+                eq(ddata[96:], b"\x00" * (cl_bytes - 96), "shared/ zero tail")
+
+                f.seek(heap_byte_off + (lcl - 2) * cl_bytes)
+                ldata = f.read(cl_bytes)
+                rset = ldata[0:96]
+                eq(rset[0], 0x85, "README.md file entry")
+                eq(rset[1], 2, "README.md entry set count")
+                eq(struct.unpack_from("<H", rset, 2)[0], _exfat_set_csum(rset), "README.md checksum")
+                eq(struct.unpack_from("<H", rset, 4)[0], 0x0020, "README.md archive attr")
+                eq(rset[32], 0xC0, "README.md stream ext")
+                eq(rset[33], 0x03, "README.md NoFatChain")
+                eq(rset[35], 9, "README.md name len")
+                eq(struct.unpack_from("<H", rset, 36)[0], _exfat_name_hash("README.md"), "README.md NameHash")
+                rvdl = struct.unpack_from("<Q", rset, 40)[0]
+                rcl = struct.unpack_from("<I", rset, 52)[0]
+                rdlen = struct.unpack_from("<Q", rset, 56)[0]
+                eq(rvdl, rdlen, "README.md ValidDataLength == DataLength")
+                check(0 < rdlen < 4096, f"README.md size {rdlen}")
+                eq(rset[66:66 + 18].decode("utf-16le"), "README.md", "README.md name")
+                eq(ldata[96:], b"\x00" * (cl_bytes - 96), "launcher/ zero tail")
+
+                f.seek(heap_byte_off + (rcl - 2) * cl_bytes)
+                rdata = f.read(cl_bytes)
+                rtext = rdata[:rdlen].decode("utf-8")
+                check("GIZLETDATA/shared/launcher/" in rtext, "README.md mentions shared/launcher")
+                eq(rdata[rdlen:], b"\x00" * (cl_bytes - rdlen), "README.md cluster zero tail")
+                extra_clusters = [lcl, rcl]
+            else:
+                eq(ddata, b"\x00" * cl_bytes, f"{dname}/ cluster is empty")
             found_dirs.append((dname, dcl))
             pos += 96
         eq([n for n, _ in found_dirs], list(expect_dirs), "root subdirectories")
@@ -1669,7 +1712,7 @@ def verify_exfat_p4(disk, p4_start, p4_sectors, expect_label="GIZLETDATA",
         # Verify FAT entries and zero tail
         bm_cls = (bm_len + cl_bytes - 1) // cl_bytes
         up_cls = (up_len + cl_bytes - 1) // cl_bytes
-        used_cls = bm_cls + up_cls + 1 + len(found_dirs)
+        used_cls = bm_cls + up_cls + 1 + len(found_dirs) + len(extra_clusters)
         f.seek(part_off + fat_off * 512)
         fat_head = struct.unpack(f"<{used_cls + 4}I", f.read((used_cls + 4) * 4))
         eq(fat_head[0], 0xFFFFFFF8, "FAT[0]")
@@ -1683,6 +1726,8 @@ def verify_exfat_p4(disk, p4_start, p4_sectors, expect_label="GIZLETDATA",
         eq(fat_head[root_cl], 0xFFFFFFFF, "FAT root")
         for _, dcl in found_dirs:
             eq(fat_head[dcl], 0, "FAT NoFatChain dir entry zero")
+        for ecl in extra_clusters:
+            eq(fat_head[ecl], 0, "FAT NoFatChain launcher/readme entry zero")
         # Check last sector of FAT is zero
         f.seek(part_off + (fat_off + fat_len - 1) * 512)
         eq(f.read(512), b"\x00" * 512, "FAT tail zero")
