@@ -481,18 +481,16 @@ old one's.
 ### `uninstall`
 
 `{"app":"io.gizlet.hello"}` (with optional `"kind":"app"|"runtime"`) →
-`{"removed":true}` (plus `"gc_runtimes":[...]` when uninstalling an app
-garbage-collects newly unreferenced runtimes), or `{"removed":false}` when
-it is not installed (nothing written). A service is `unsupported`; a
-runtime still referenced (directly or transitively) by any installed app or
-service is `invalid`; a package whose manifest does not load is `invalid`
-(the handheld's `gizlet uninstall` cannot remove it either). After the
-recovery above, the package's folder is renamed to `.remove-<id>-gizlet-card`,
-for apps `origins.json` is written without `<id>` (created as `{}` when
-missing), the folder is deleted, and for apps any runtimes under
-`device/packages/runtimes/` no longer reachable from remaining apps or
-services are removed the same way. The data each profile keeps for the app
-(`profiles/*/apps/<id>/`) stays, as on the handheld.
+`{"removed":true}`, or `{"removed":false}` when it is not installed (nothing
+written). A service is `unsupported`; a runtime still referenced (directly or
+transitively) by any installed app or service is `invalid`; a package whose
+manifest does not load is `invalid` (the handheld's `gizlet uninstall` cannot
+remove it either). After the recovery above, the package's folder is renamed to
+`.remove-<id>-gizlet-card`, for apps `origins.json` is written without `<id>`
+(created as `{}` when missing), and the folder is deleted. Uninstalling an app
+does not remove runtimes under `device/packages/runtimes/` that become
+unreferenced; remove unused runtimes explicitly with `uninstall`. The data each
+profile keeps for the app (`profiles/*/apps/<id>/`) stays, as on the handheld.
 
 ### `asset_add`
 
@@ -803,7 +801,10 @@ fields, floats at serde_json's edges and an unparseable file; recovery of
 a card cut mid-install (`.old-<id>`, `pending.json` in its sequence form,
 stray staging folders); packages with every mode, folder and compression
 variant; 65 packages both refuse, one per zip, `CHECKSUMS` and manifest
-rule; Schema 3 runtimes, origins, cross-kind conflicts, and refcount GC;
+rule; Schema 3 runtimes, origins, cross-kind conflicts, and dependency-checked
+runtime uninstall (uninstalling an app leaves unreferenced runtimes intact,
+unlike the pinned v0.7.2 reference which still auto-GCs them, so the equivalence
+test compares around the kept runtime and then uninstalls it explicitly);
 the boot profile and the stars file rules; an indexed (htree) apps
 folder; a package installed from `device/inbox/`; two Store packages. The
 crash tests cut an app update, a runtime update, and an uninstall before each of their writes.

@@ -4318,7 +4318,7 @@ int op_install(const cJSON *args, cJSON **result)
 	return install(args, result);
 }
 
-/* ---- uninstall and runtime refcount GC ---- */
+/* ---- uninstall and runtime dependency checks ---- */
 
 struct pkg_node {
 	char *id;
@@ -4535,85 +4535,6 @@ out:
 	return rc;
 }
 
-/* Removes unreferenced runtimes under device/packages/runtimes/. */
-static int gc_runtimes(const struct dirs *d, char ***removed_out, size_t *count_out)
-{
-	struct pkg_node *apps = NULL, *svcs = NULL, *rts = NULL;
-	size_t napps = 0, nsvcs = 0, nrts = 0, i, qlen = 0, nrm = 0;
-	unsigned char *seen = NULL;
-	size_t *queue = NULL;
-	char **removed = NULL;
-	int rc = -1;
-
-	*removed_out = NULL;
-	*count_out = 0;
-	if (!d->runtimes)
-		return 0;
-	if (scan_pkg_nodes(d->runtimes, 0, 1, 1, 0, &rts, &nrts))
-		goto out;
-	if (!nrts) {
-		rc = 0;
-		goto out;
-	}
-	if (scan_pkg_nodes(d->apps, 0, 0, 0, 0, &apps, &napps) ||
-	    scan_pkg_nodes(d->services, 1, 0, 0, 0, &svcs, &nsvcs))
-		goto out;
-	seen = calloc(nrts, 1);
-	queue = gc_xmalloc(nrts * sizeof(*queue));
-	removed = gc_xmalloc(nrts * sizeof(*removed));
-	if (!seen) {
-		fputs("gizlet-card: out of memory\n", stderr);
-		exit(1);
-	}
-	for (i = 0; i < napps + nsvcs; i++) {
-		const struct pkg_node *pkg = i < napps ? &apps[i] : &svcs[i - napps];
-
-		mark_from_manifest(&pkg->m, rts, nrts, seen, queue, &qlen);
-	}
-	expand_rt_queue(rts, nrts, seen, queue, &qlen);
-	for (i = 0; i < nrts; i++) {
-		size_t idlen = strlen(rts[i].id);
-		char *trash;
-		unsigned room;
-
-		if (seen[i])
-			continue;
-		trash = concat3(".remove-", rts[i].id, TRASH_SUFFIX);
-		if (room_beside(d->runtimes, rts[i].id, &room)) {
-			free(trash);
-			goto out;
-		}
-		if (room < grow(idlen, strlen(trash))) {
-			free(trash);
-			continue;
-		}
-		if (fsx_rename(d->runtimes, rts[i].id, trash) || fsx_remove(d->runtimes, trash)) {
-			free(trash);
-			goto out;
-		}
-		free(trash);
-		removed[nrm++] = gc_strdup(rts[i].id);
-	}
-	if (nrm > 1)
-		qsort(removed, nrm, sizeof(*removed), cmp_cstr);
-	*removed_out = removed;
-	*count_out = nrm;
-	removed = NULL;
-	rc = 0;
-out:
-	if (removed) {
-		for (i = 0; i < nrm; i++)
-			free(removed[i]);
-		free(removed);
-	}
-	free(seen);
-	free(queue);
-	free_pkg_nodes(apps, napps);
-	free_pkg_nodes(svcs, nsvcs);
-	free_pkg_nodes(rts, nrts);
-	return rc;
-}
-
 int op_uninstall(const cJSON *args, cJSON **result)
 {
 	struct ext2_inode_large inode;
@@ -4623,8 +4544,8 @@ int op_uninstall(const cJSON *args, cJSON **result)
 	const cJSON *kind_arg;
 	char stamp[48], *old_name = NULL, *trash = NULL;
 	const char *app, *want_kind = NULL;
-	char **gc_list = NULL, **deps = NULL;
-	size_t gc_count = 0, dep_count = 0, idlen, i;
+	char **deps = NULL;
+	size_t dep_count = 0, idlen, i;
 	ext2_ino_t ino, target_dir = 0;
 	int is_rt = 0, backup = 0, app_rc, rt_rc, svc_rc, rc = -1;
 	unsigned room;
@@ -4744,18 +4665,10 @@ int op_uninstall(const cJSON *args, cJSON **result)
 	}
 	if (fsx_remove(target_dir, trash))
 		goto fail;
-	if (!is_rt && gc_runtimes(&d, &gc_list, &gc_count))
-		goto fail;
 	if (card_flush())
 		goto out;
 	*result = cJSON_CreateObject();
 	cJSON_AddBoolToObject(*result, "removed", 1);
-	if (gc_count > 0) {
-		cJSON *arr = cJSON_AddArrayToObject(*result, "gc_runtimes");
-
-		for (i = 0; i < gc_count; i++)
-			cJSON_AddItemToArray(arr, cJSON_CreateString(gc_list[i]));
-	}
 	rc = 0;
 	goto out;
 fail:
@@ -4770,9 +4683,6 @@ out:
 	for (i = 0; i < dep_count; i++)
 		free(deps[i]);
 	free(deps);
-	for (i = 0; i < gc_count; i++)
-		free(gc_list[i]);
-	free(gc_list);
 	store_state_free(&st);
 	free(old_name);
 	free(trash);
