@@ -41,7 +41,8 @@ and `pending.json`, and the stars files (`profiles/<id>/launcher/inbox-stars`,
 `device/inbox-stars`), and for `asset_add` and `asset_remove` an already
 installed package under `device/packages/{apps,services}/<id>/` and
 `device/store/origins.json`; the rest it reads or leaves alone (and writes
-to partition 3 are windowed to partition 3 so partition 4 is never modified).
+to partition 3 are windowed to partition 3 so partition 4 is never modified;
+only `grow --create-exfat-p4` writes partition 4).
 
 ## Command line
 
@@ -73,8 +74,8 @@ gizlet-card --version
   after `grow`, or as `"target_bytes"` in `grow`'s JSON argument.
 - `--create-exfat-p4` (`grow` only, requires `--target-bytes`): create MBR
   partition 4 (`0x07`) after partition 3 filling the rest of the disk and
-  format it as exFAT labeled `GIZLETDATA` with empty `apps/` and `shared/`
-  directories. May also be passed as `"create_exfat_p4": true` in `grow`'s
+  format it as exFAT labeled `GIZLETDATA` with an empty `apps/` and
+  `shared/launcher/README.md`. May also be passed as `"create_exfat_p4": true` in `grow`'s
   JSON argument.
 - `COMMAND` is one operation below, or `serve`. JSON is the operation's
   arguments as one object.
@@ -690,7 +691,7 @@ Optional arguments (passed via CLI flags `--target-bytes BYTES` /
   (requiring at least 16 MiB, else failing before any write with `no_space`)
   as an exFAT filesystem labeled `GIZLETDATA` (unique random volume serial,
   standard 5836-byte compressed Up-case table, Main + Backup boot regions,
-  and empty root `apps/` and `shared/` directories), syncs and verifies every
+  an empty root `apps/`, and `shared/launcher/README.md`), syncs and verifies every
   written metadata region, then publishes MBR entry 4 (type `0x07`) and
   verifies sector 0. If a valid `0x07` partition 4 already exists, `grow`
   leaves both partitions untouched and reports `grown: false`,
